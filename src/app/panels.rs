@@ -247,9 +247,7 @@ impl VoiceDeskApp {
             self.set_show_settings(open);
         }
         if !changed.is_empty() {
-            if let Err(error) = self.persist_preferences(&changed) {
-                self.append_log(format!("設定保存失敗: {error}"));
-            }
+            self.persist_preferences(&changed);
         }
     }
 

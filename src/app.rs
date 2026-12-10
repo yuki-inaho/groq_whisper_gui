@@ -1,6 +1,7 @@
 use crate::audio::{self, AudioCaptureRequest, InputDeviceInfo, RecordingSession};
 use crate::config::AppConfig;
 use crate::copy_guard::{CopyGuard, CopyRequestDecision, SuccessCopy};
+use crate::hotkey::HotkeyAction;
 use crate::hotkey_listener::KeyboardEvent;
 use crate::persistence::{self, LastResultRecord, StoredAppState};
 use crate::transcriber;
@@ -22,10 +23,15 @@ use job::{
 };
 use log::LogBuffer;
 use shortcuts::{
-    is_quit_key, reserve_shortcut_keys, select_shortcuts, window_keys_from_events, KeyboardHealth,
-    ShortcutBackend,
+    classify_shortcut, reserve_shortcut_keys, select_shortcuts, window_keys_from_events,
+    KeyboardHealth, ShortcutAction, ShortcutBackend,
 };
 use view::{advance_result_index, compact_status_message, format_duration};
+
+/// 手動コピー成功時に、状態表示とログの両方へ出す文言。
+const COPIED_LAST_TRANSCRIPT_MESSAGE: &str = "直前の文字起こしをクリップボードへコピーしました。";
+/// 録音停止直後に、状態表示と `Stage` メッセージの両方へ出す文言。
+const FINALIZING_RECORDING_MESSAGE: &str = "録音停止。音声ファイルを確定しています。";
 
 pub struct VoiceDeskApp {
     config: AppConfig,
@@ -91,7 +97,10 @@ impl VoiceDeskApp {
         persisted: StoredAppState,
     ) -> Self {
         let ui_font = crate::ui::configure(&cc.egui_ctx);
-        let devices = audio::list_input_devices().unwrap_or_default();
+        let InitialDevices {
+            devices,
+            listing_error,
+        } = initial_devices(audio::list_input_devices());
         let selected_device = resolve_initial_device(&config, &persisted, &devices);
         let (tx, rx) = unbounded();
         let (shortcut_backend, shortcut_logs) =
@@ -121,12 +130,11 @@ impl VoiceDeskApp {
         };
 
         app.show_settings = app.config.show_settings_on_launch;
-        app.append_log("UI テーマ: light".to_string());
+        app.append_log("UI テーマ: light");
         match ui_font {
             Some(path) => app.append_log(format!("UI フォント: {}", path.display())),
             None => app.append_log(
-                "日本語 UI フォントを自動検出できませんでした。システムの既定フォントを使います。"
-                    .to_string(),
+                "日本語 UI フォントを自動検出できませんでした。システムの既定フォントを使います。",
             ),
         }
         app.append_log(format!(
@@ -134,16 +142,14 @@ impl VoiceDeskApp {
             app.config.hotkeys.description()
         ));
 
-        if let Some(device) = &app.selected_device {
-            app.append_log(format!("入力デバイス: {device}"));
-        } else {
-            app.append_log("利用可能な入力デバイスが見つかりませんでした。".to_string());
-        }
+        app.append_log(initial_device_log(
+            listing_error.as_deref(),
+            app.selected_device.as_deref(),
+        ));
 
         if app.config.api_key.is_none() {
             app.append_log(
-                "GROQ_API_KEY が未設定です。録音はできますが、転写 API 呼び出しは失敗します。"
-                    .to_string(),
+                "GROQ_API_KEY が未設定です。録音はできますが、転写 API 呼び出しは失敗します。",
             );
         }
 
@@ -179,7 +185,7 @@ impl VoiceDeskApp {
                             self.append_log(format!("エラー: {error}"));
                             if self.copy_guard.resolve_failure() {
                                 self.append_log(
-                                    "転写に失敗したため、予約していたコピーを取り消しました（前回の結果はコピーしません）。".to_string(),
+                                    "転写に失敗したため、予約していたコピーを取り消しました（前回の結果はコピーしません）。",
                                 );
                             }
                         }
@@ -209,7 +215,7 @@ impl VoiceDeskApp {
             .copy_guard
             .resolve_success(self.config.copy_to_clipboard);
         if success_copy == SuccessCopy::Reserved {
-            self.append_log("予約していたコピーを新しい転写結果で実行します。".to_string());
+            self.append_log("予約していたコピーを新しい転写結果で実行します。");
         }
         let copied_to_clipboard =
             success_copy.should_copy() && self.copy_text_to_clipboard(&job.transcript.text);
@@ -236,9 +242,7 @@ impl VoiceDeskApp {
         self.session_usage
             .record_transcription(&model, recording_duration);
 
-        if let Err(error) = self.persist_last_result() {
-            self.append_log(format!("設定保存失敗: {error}"));
-        }
+        self.save_persisted_or_log();
 
         let status_message = match request_id.as_deref() {
             Some(request_id) => format!(
@@ -259,7 +263,7 @@ impl VoiceDeskApp {
         ));
 
         if let Some(raw_response) = job.transcript.raw_response {
-            self.append_log("Groq 応答 JSON をデバッグログに保持しました。".to_string());
+            self.append_log("Groq 応答 JSON をデバッグログに保持しました。");
             self.append_log(raw_response);
         }
     }
@@ -292,18 +296,13 @@ impl VoiceDeskApp {
             CopyRequestDecision::CopyNow => {
                 let text = self.transcript_text.clone();
                 if self.copy_text_to_clipboard(&text) {
-                    self.status = UiStatus::Success(
-                        "直前の文字起こしをクリップボードへコピーしました。".to_string(),
-                    );
-                    self.append_log(
-                        "直前の文字起こしをクリップボードへコピーしました。".to_string(),
-                    );
+                    self.status = UiStatus::Success(COPIED_LAST_TRANSCRIPT_MESSAGE.to_string());
+                    self.append_log(COPIED_LAST_TRANSCRIPT_MESSAGE);
                 }
             }
             CopyRequestDecision::Defer => {
                 self.append_log(
-                    "転写中のためコピーを予約しました。完了後に新しい結果をコピーします。"
-                        .to_string(),
+                    "転写中のためコピーを予約しました。完了後に新しい結果をコピーします。",
                 );
             }
         }
@@ -319,8 +318,7 @@ impl VoiceDeskApp {
         ));
         if cancelled_pending {
             self.append_log(
-                "トグル OFF により予約していたコピーを取り消しました（前回の結果はコピーしません）。"
-                    .to_string(),
+                "トグル OFF により予約していたコピーを取り消しました（前回の結果はコピーしません）。",
             );
         }
     }
@@ -343,7 +341,7 @@ impl VoiceDeskApp {
                         .map(|device| device.name.clone());
                 }
 
-                self.append_log("入力デバイス一覧を更新しました。".to_string());
+                self.append_log("入力デバイス一覧を更新しました。");
             }
             Err(error) => {
                 self.status = UiStatus::Error(error.to_string());
@@ -352,21 +350,24 @@ impl VoiceDeskApp {
         }
     }
 
-    /// 転写結果だけを保存する。CLI / 環境変数による実行時上書きや、設定画面の
-    /// 表示状態は保存しない。
-    fn persist_last_result(&mut self) -> anyhow::Result<()> {
-        persistence::save_state(&self.persisted)
+    /// `self.persisted` を保存する。失敗しても動作は続けるが、必ずログへ残す
+    /// (暗黙に握りつぶさない)。`persisted` へは、転写結果・設定画面でユーザーが実際に変更した
+    /// 項目・設定画面の表示状態だけを反映するので、CLI / 環境変数による実行時上書きは保存されない。
+    fn save_persisted_or_log(&mut self) {
+        if let Err(error) = persistence::save_state(&self.persisted) {
+            self.append_log(format!("設定保存失敗: {error}"));
+        }
     }
 
     /// 設定画面でユーザーが実際に変更した項目だけを保存する。
-    fn persist_preferences(&mut self, changed: &BTreeSet<PreferenceField>) -> anyhow::Result<()> {
+    fn persist_preferences(&mut self, changed: &BTreeSet<PreferenceField>) {
         apply_preference_changes(
             &mut self.persisted,
             &self.config,
             self.selected_device.as_deref(),
             changed,
         );
-        persistence::save_state(&self.persisted)
+        self.save_persisted_or_log();
     }
 
     /// ユーザー操作で設定画面の表示状態が変わった時だけ保存する。
@@ -378,18 +379,16 @@ impl VoiceDeskApp {
 
         self.show_settings = show;
         self.persisted.show_settings = show;
-        if let Err(error) = persistence::save_state(&self.persisted) {
-            self.append_log(format!("設定保存失敗: {error}"));
-        }
+        self.save_persisted_or_log();
     }
 
-    fn append_log(&mut self, message: String) {
-        self.logs.push(&message);
+    fn append_log(&mut self, message: impl Into<String>) {
+        self.logs.push(&message.into());
     }
 
     fn start_recording(&mut self) {
         if let Err(reason) = can_start_recording(self.recorder.is_some(), &self.in_flight_jobs) {
-            self.append_log(reason.to_string());
+            self.append_log(reason);
             return;
         }
 
@@ -400,7 +399,7 @@ impl VoiceDeskApp {
 
         match audio::start_recording(request) {
             Ok(session) => {
-                self.append_log("録音を開始しました。".to_string());
+                self.append_log("録音を開始しました。");
                 self.recorder = Some(session);
                 self.status = UiStatus::Recording;
             }
@@ -421,14 +420,12 @@ impl VoiceDeskApp {
         let keep_audio = self.config.keep_audio;
 
         self.in_flight_jobs.start();
-        self.status = UiStatus::Processing("録音停止。音声ファイルを確定しています。".to_string());
+        self.status = UiStatus::Processing(FINALIZING_RECORDING_MESSAGE.to_string());
 
         // `RecordingSession` holds a `cpal::Stream`, which is `!Send` on ALSA/
         // JACK backends. Finalize the recording on the current (UI) thread so
         // only the `Send`-safe `CompletedRecording` crosses the thread boundary.
-        let _ = tx.send(AppMessage::Stage(
-            "録音停止。音声ファイルを確定しています。".to_string(),
-        ));
+        let _ = tx.send(AppMessage::Stage(FINALIZING_RECORDING_MESSAGE.to_string()));
         let recording = match session.stop() {
             Ok(recording) => recording,
             Err(error) => {
@@ -521,23 +518,22 @@ impl VoiceDeskApp {
         key: egui::Key,
         modifiers: egui::Modifiers,
     ) -> bool {
-        if is_quit_key(key) {
-            self.request_exit(ctx);
-            return true;
-        }
-
-        match self.config.hotkeys.trigger(key, modifiers) {
-            Some(crate::hotkey::HotkeyAction::Toggle) => {
+        match classify_shortcut(&self.config.hotkeys, key, modifiers) {
+            Some(ShortcutAction::Quit) => {
+                self.request_exit(ctx);
+                true
+            }
+            Some(ShortcutAction::Hotkey(HotkeyAction::Toggle)) => {
                 self.toggle_recording();
                 true
             }
-            Some(crate::hotkey::HotkeyAction::Start) => {
+            Some(ShortcutAction::Hotkey(HotkeyAction::Start)) => {
                 if self.recorder.is_none() {
                     self.start_recording();
                 }
                 true
             }
-            Some(crate::hotkey::HotkeyAction::Stop) => {
+            Some(ShortcutAction::Hotkey(HotkeyAction::Stop)) => {
                 if self.recorder.is_some() {
                     self.stop_recording();
                 }
@@ -640,6 +636,38 @@ fn apply_preference_changes(
     }
 }
 
+/// 起動時の入力デバイス一覧の取得結果。
+struct InitialDevices {
+    devices: Vec<InputDeviceInfo>,
+    /// 取得に失敗したときの理由 (成功時は `None`)。
+    listing_error: Option<String>,
+}
+
+/// 取得結果をアプリが使う形へ変える。失敗しても起動は続けるが (一覧は空)、
+/// 失敗を握りつぶして空にせず、理由を残して呼び出し側がログへ出せるようにする (RV-19)。
+fn initial_devices(listing: anyhow::Result<Vec<InputDeviceInfo>>) -> InitialDevices {
+    match listing {
+        Ok(devices) => InitialDevices {
+            devices,
+            listing_error: None,
+        },
+        Err(error) => InitialDevices {
+            devices: Vec::new(),
+            // 原因の連鎖まで残す (`{error:#}`)。
+            listing_error: Some(format!("{error:#}")),
+        },
+    }
+}
+
+/// 起動ログに出す、入力デバイスの状況 1 行。
+fn initial_device_log(listing_error: Option<&str>, selected: Option<&str>) -> String {
+    match (listing_error, selected) {
+        (Some(reason), _) => format!("入力デバイス一覧の取得に失敗: {reason}"),
+        (None, Some(device)) => format!("入力デバイス: {device}"),
+        (None, None) => "利用可能な入力デバイスが見つかりませんでした。".to_string(),
+    }
+}
+
 fn resolve_initial_device(
     config: &AppConfig,
     persisted: &StoredAppState,
@@ -715,6 +743,51 @@ mod tests {
         assert_eq!(persisted.hotkey_toggle.as_deref(), Some("Space"));
         assert!(persisted.hotkey_start.is_none());
         assert!(persisted.hotkey_stop.is_none());
+    }
+
+    fn device(name: &str, is_default: bool) -> InputDeviceInfo {
+        InputDeviceInfo {
+            name: name.to_string(),
+            default_sample_rate: 48_000,
+            channels: 1,
+            is_default,
+        }
+    }
+
+    #[test]
+    fn initial_devices_reports_listing_failure_explicitly() {
+        let failure = anyhow::anyhow!("no audio host").context("failed to enumerate devices");
+        let initial = initial_devices(Err(failure));
+
+        // 一覧は空のまま起動を続けるが、理由 (原因の連鎖を含む) は失われない。
+        assert!(initial.devices.is_empty());
+        let reason = initial.listing_error.expect("failure must be kept");
+        assert_eq!(reason, "failed to enumerate devices: no audio host");
+        assert_eq!(
+            initial_device_log(Some(&reason), None),
+            "入力デバイス一覧の取得に失敗: failed to enumerate devices: no audio host"
+        );
+    }
+
+    #[test]
+    fn initial_devices_keeps_listed_devices_without_error() {
+        let initial = initial_devices(Ok(vec![device("Mic A", true), device("Mic B", false)]));
+
+        assert_eq!(initial.devices.len(), 2);
+        assert!(initial.listing_error.is_none());
+        assert_eq!(
+            initial_device_log(None, Some("Mic A")),
+            "入力デバイス: Mic A"
+        );
+    }
+
+    #[test]
+    fn initial_device_log_distinguishes_no_device_from_listing_failure() {
+        // 取得は成功したがデバイスが無い場合は、失敗とは別の文言にする。
+        assert_eq!(
+            initial_device_log(None, None),
+            "利用可能な入力デバイスが見つかりませんでした。"
+        );
     }
 
     #[test]
