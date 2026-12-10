@@ -1018,6 +1018,9 @@ mod tests {
         scan_failure: Option<String>,
         open_calls: HashMap<PathBuf, usize>,
         live_readers: Arc<AtomicUsize>,
+        /// 直近のスキャン開始時点の生存リーダー数。監視スレッドは 1 本なので、スキャン開始時には
+        /// 直前の周期 (open → attach → 重複デバイスの破棄) が完全に終わっている。
+        live_readers_at_scan_start: usize,
     }
 
     /// テストと `FakeSource` が共有する「/dev/input の中身」。
@@ -1056,6 +1059,12 @@ mod tests {
 
         fn live_readers(&self) -> usize {
             self.state().live_readers.load(Ordering::SeqCst)
+        }
+
+        /// 直近のスキャン開始時点の生存リーダー数。周期の途中 (open 済みで破棄前の重複デバイス)
+        /// を観測してしまわないよう、周期の境界で取った値を返す。
+        fn live_readers_at_last_scan_start(&self) -> usize {
+            self.state().live_readers_at_scan_start
         }
 
         /// キーボードを接続する。同じ `name` に別の `id` で呼ぶと、ノードの入れ替わりになる。
@@ -1119,7 +1128,8 @@ mod tests {
         fn scan(&mut self) -> Result<Vec<(PathBuf, NodeId)>> {
             // スキャン開始を通知する。テスト側が受信を止めていても動作には影響させない。
             let _ = self.scans.send(());
-            let state = self.world.state();
+            let mut state = self.world.state();
+            state.live_readers_at_scan_start = state.live_readers.load(Ordering::SeqCst);
             if let Some(reason) = &state.scan_failure {
                 bail!("{reason}");
             }
@@ -1376,8 +1386,9 @@ mod tests {
             "the node must have been probed again"
         );
         assert_no_event(&listener);
+        // `live_readers()` は open 済みで破棄前の重複デバイスを一瞬数えうるため、周期の境界で取った値を見る。
         assert_eq!(
-            world.live_readers(),
+            world.live_readers_at_last_scan_start(),
             1,
             "the duplicate device must be dropped, not read"
         );
