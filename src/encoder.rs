@@ -608,6 +608,308 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
+    // ---- 特性化テスト (Block 4 / 手順 20 の前に、ffmpeg / lame の外部契約を固定する) ----
+    //
+    // 偽ツール `tests/support/fake_piped_tool.sh` を ffmpeg / lame の代わりに起動し、
+    // 実際に子プロセスへ渡った引数列・成功時のメタデータ・失敗時のエラー文言を観測する。
+    // 実機の ffmpeg / lame には依存しない (ignored ではない)。
+
+    fn fake_piped_tool() -> String {
+        format!(
+            "{}/tests/support/fake_piped_tool.sh",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    /// 偽ツールの出力・引数記録・モード指定ファイルを置く一時ディレクトリ。Drop で削除する。
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "groq-whisper-encoder-{label}-{}-{}",
+                std::process::id(),
+                chrono::Local::now()
+                    .timestamp_nanos_opt()
+                    .unwrap_or_default()
+            ));
+            fs::create_dir_all(&path).expect("create scratch dir");
+            Self(path)
+        }
+
+        fn output_path(&self) -> PathBuf {
+            self.0.join("out.mp3")
+        }
+
+        fn set_mode(&self, mode: &str) {
+            fs::write(self.0.join("out.mp3.mode"), mode).expect("write fake tool mode");
+        }
+
+        fn recorded_args(&self) -> Vec<String> {
+            fs::read_to_string(self.0.join("out.mp3.args"))
+                .expect("fake tool must record its arguments")
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 入力・出力の各値がすべて異なる設定。引数の取り違えを検出できるようにする。
+    fn distinct_value_settings(tool_path: &str, scratch: &ScratchDir) -> EncoderSettings {
+        EncoderSettings {
+            format: EncoderFormat::Mp3,
+            mp3_encoder: Mp3EncoderBackend::Ffmpeg,
+            ffmpeg_path: tool_path.to_string(),
+            ffmpeg_extra_args: vec!["-af".to_string(), "volume=2".to_string()],
+            lame_path: tool_path.to_string(),
+            gpu_offload: GpuOffloadMode::Off,
+            temp_dir: scratch.0.clone(),
+            bitrate_kbps: 64,
+            output_sample_rate: 22_050,
+            output_channels: 1,
+            keep_audio: false,
+        }
+    }
+
+    fn write_and_finish(mut encoder: Box<dyn StreamingEncoder>) -> Result<EncodedAudio> {
+        encoder.write_samples(&[0_i16; 64]).expect("write samples");
+        encoder.finish()
+    }
+
+    fn assert_fake_tool_output(encoded: &EncodedAudio, scratch: &ScratchDir) {
+        assert_eq!(encoded.path, scratch.output_path());
+        assert_eq!(encoded.format, EncoderFormat::Mp3);
+        assert_eq!(encoded.file_name, "out.mp3");
+        assert_eq!(encoded.byte_len, 10, "fake tool writes 10 bytes");
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn ffmpeg_encoder_passes_expected_arguments_to_the_process() {
+        let scratch = ScratchDir::new("ffmpeg-args");
+        let settings = distinct_value_settings(&fake_piped_tool(), &scratch);
+        let input_spec = AudioInputSpec {
+            sample_rate: 44_100,
+            channels: 2,
+        };
+        let output_path = scratch.output_path();
+
+        let encoder = FfmpegMp3Encoder::new(&settings, input_spec, output_path.clone())
+            .expect("spawn fake ffmpeg");
+        let encoded = write_and_finish(Box::new(encoder)).expect("fake ffmpeg succeeds");
+
+        assert_fake_tool_output(&encoded, &scratch);
+        let mut expected = strings(&[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "s16le",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-i",
+            "pipe:0",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "22050",
+            "-codec:a",
+            "libmp3lame",
+            "-b:a",
+            "64k",
+            "-write_xing",
+            "0",
+            "-af",
+            "volume=2",
+            "-y",
+        ]);
+        expected.push(output_path.to_string_lossy().to_string());
+        assert_eq!(scratch.recorded_args(), expected);
+    }
+
+    #[test]
+    fn lame_encoder_passes_expected_arguments_for_mono_input() {
+        let scratch = ScratchDir::new("lame-args-mono");
+        let settings = distinct_value_settings(&fake_piped_tool(), &scratch);
+        let input_spec = AudioInputSpec {
+            sample_rate: 16_000,
+            channels: 1,
+        };
+        let output_path = scratch.output_path();
+
+        let encoder = LameMp3Encoder::new(&settings, input_spec, output_path.clone())
+            .expect("spawn fake lame");
+        let encoded = write_and_finish(Box::new(encoder)).expect("fake lame succeeds");
+
+        assert_fake_tool_output(&encoded, &scratch);
+        let mut expected = strings(&[
+            "--quiet",
+            "-r",
+            "-s",
+            "16",
+            "--signed",
+            "--little-endian",
+            "--resample",
+            "22.05",
+            "-m",
+            "m",
+            "-b",
+            "64",
+            "-",
+        ]);
+        expected.push(output_path.to_string_lossy().to_string());
+        assert_eq!(scratch.recorded_args(), expected);
+    }
+
+    #[test]
+    fn lame_encoder_passes_expected_arguments_for_stereo_input() {
+        let scratch = ScratchDir::new("lame-args-stereo");
+        let settings = distinct_value_settings(&fake_piped_tool(), &scratch);
+        let input_spec = AudioInputSpec {
+            sample_rate: 44_100,
+            channels: 2,
+        };
+        let output_path = scratch.output_path();
+
+        let encoder = LameMp3Encoder::new(&settings, input_spec, output_path.clone())
+            .expect("spawn fake lame");
+        let encoded = write_and_finish(Box::new(encoder)).expect("fake lame succeeds");
+
+        assert_fake_tool_output(&encoded, &scratch);
+        let mut expected = strings(&[
+            "--quiet",
+            "-r",
+            "-s",
+            "44.1",
+            "--signed",
+            "--little-endian",
+            "--resample",
+            "22.05",
+            "-m",
+            "m",
+            "-a",
+            "-b",
+            "64",
+            "-",
+        ]);
+        expected.push(output_path.to_string_lossy().to_string());
+        assert_eq!(scratch.recorded_args(), expected);
+    }
+
+    #[test]
+    fn ffmpeg_encoder_reports_libmp3lame_unsupported_message() {
+        let scratch = ScratchDir::new("ffmpeg-no-libmp3lame");
+        scratch.set_mode("unknown_libmp3lame");
+        let settings = distinct_value_settings(&fake_piped_tool(), &scratch);
+        let input_spec = AudioInputSpec {
+            sample_rate: 48_000,
+            channels: 1,
+        };
+
+        let encoder = FfmpegMp3Encoder::new(&settings, input_spec, scratch.output_path())
+            .expect("spawn fake ffmpeg");
+        let error = write_and_finish(Box::new(encoder)).expect_err("fake ffmpeg must fail");
+
+        assert_eq!(
+            error.to_string(),
+            "ffmpeg does not support libmp3lame (--mp3-encoder ffmpeg) on this system: \
+             Unknown encoder 'libmp3lame'. \
+             Re-run with --mp3-encoder lame to use the stand-alone lame binary instead."
+        );
+    }
+
+    #[test]
+    fn ffmpeg_encoder_reports_untrimmed_stderr_on_generic_failure() {
+        let scratch = ScratchDir::new("ffmpeg-fail");
+        scratch.set_mode("fail");
+        let settings = distinct_value_settings(&fake_piped_tool(), &scratch);
+        let input_spec = AudioInputSpec {
+            sample_rate: 48_000,
+            channels: 1,
+        };
+
+        let encoder = FfmpegMp3Encoder::new(&settings, input_spec, scratch.output_path())
+            .expect("spawn fake ffmpeg");
+        let error = write_and_finish(Box::new(encoder)).expect_err("fake ffmpeg must fail");
+
+        // stderr は trim せずそのまま埋め込まれる (末尾の改行を含む)。
+        assert_eq!(
+            error.to_string(),
+            "ffmpeg failed during mp3 encoding: fake tool failure\n"
+        );
+    }
+
+    #[test]
+    fn lame_encoder_reports_untrimmed_stderr_on_failure() {
+        let scratch = ScratchDir::new("lame-fail");
+        scratch.set_mode("fail");
+        let settings = distinct_value_settings(&fake_piped_tool(), &scratch);
+        let input_spec = AudioInputSpec {
+            sample_rate: 48_000,
+            channels: 1,
+        };
+
+        let encoder = LameMp3Encoder::new(&settings, input_spec, scratch.output_path())
+            .expect("spawn fake lame");
+        let error = write_and_finish(Box::new(encoder)).expect_err("fake lame must fail");
+
+        assert_eq!(
+            error.to_string(),
+            "lame failed during mp3 encoding: fake tool failure\n"
+        );
+    }
+
+    #[test]
+    fn ffmpeg_encoder_launch_failure_names_the_configured_path() {
+        let scratch = ScratchDir::new("ffmpeg-launch");
+        let settings = distinct_value_settings("/nonexistent/gwg-ffmpeg", &scratch);
+        let input_spec = AudioInputSpec {
+            sample_rate: 48_000,
+            channels: 1,
+        };
+
+        let error = FfmpegMp3Encoder::new(&settings, input_spec, scratch.output_path())
+            .err()
+            .expect("launching a missing ffmpeg must fail");
+
+        assert_eq!(
+            error.to_string(),
+            "failed to launch ffmpeg. Ensure '/nonexistent/gwg-ffmpeg' is installed and available in PATH"
+        );
+    }
+
+    #[test]
+    fn lame_encoder_launch_failure_names_the_configured_path() {
+        let scratch = ScratchDir::new("lame-launch");
+        let settings = distinct_value_settings("/nonexistent/gwg-lame", &scratch);
+        let input_spec = AudioInputSpec {
+            sample_rate: 48_000,
+            channels: 1,
+        };
+
+        let error = LameMp3Encoder::new(&settings, input_spec, scratch.output_path())
+            .err()
+            .expect("launching a missing lame must fail");
+
+        assert_eq!(
+            error.to_string(),
+            "failed to launch lame. Ensure '/nonexistent/gwg-lame' is installed and executable. \
+             Override the path with --lame-path or GROQ_LAME_PATH."
+        );
+    }
+
     /// 16 kHz / mono / 48 kbps MP3 を生成する想定の raw PCM を、
     /// 実機の `/usr/bin/lame` に pipe して `ffprobe` で検証する。
     ///
