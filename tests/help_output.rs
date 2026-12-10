@@ -37,3 +37,24 @@ fn long_help_describes_runtime_behavior_and_examples() {
     assert!(stdout.contains("Troubleshooting:"));
     assert!(stdout.contains("ffmpeg `Unknown encoder 'libmp3lame'`"));
 }
+
+#[test]
+fn help_lists_disable_evdev_hotkeys_flag_and_troubleshooting() {
+    let short = Command::new(groq_whisper_bin()).arg("-h").output().unwrap();
+    assert!(short.status.success(), "short help failed");
+    let short = String::from_utf8_lossy(&short.stdout);
+    assert!(short.contains("--disable-evdev-hotkeys"));
+
+    let long = Command::new(groq_whisper_bin())
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(long.status.success(), "long help failed");
+    let long = String::from_utf8_lossy(&long.stdout);
+    assert!(long.contains("--disable-evdev-hotkeys"));
+    assert!(long.contains("IME"));
+    assert!(
+        !long.contains("GROQ_DISABLE_EVDEV_HOTKEYS=true"),
+        "env values must stay hidden"
+    );
+}
