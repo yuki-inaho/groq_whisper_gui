@@ -36,6 +36,25 @@ pub struct EncodedAudio {
 }
 
 impl EncodedAudio {
+    /// エンコーダが書き終えた出力ファイルから `EncodedAudio` を構築する。
+    /// ファイル名を得られない場合は、既定名で補わず明示エラーにする (暗黙 fallback 禁止)。
+    fn from_output(path: &Path, format: EncoderFormat) -> Result<Self> {
+        let metadata =
+            fs::metadata(path).with_context(|| format!("failed to inspect {}", path.display()))?;
+        let file_name = path
+            .file_name()
+            .with_context(|| format!("encoded output path has no file name: {}", path.display()))?
+            .to_string_lossy()
+            .to_string();
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            format,
+            file_name,
+            byte_len: metadata.len(),
+        })
+    }
+
     /// `format` から一貫して導出される MIME type。
     /// `EncoderFormat::mime()` を薄くラップしており、`mime` 文字列を
     /// 別フィールドとして保持する冗長性 (DRY 違反) を避ける目的。
@@ -269,19 +288,7 @@ impl StreamingEncoder for FfmpegMp3Encoder {
             bail!("ffmpeg failed during mp3 encoding: {}", stderr);
         }
 
-        let metadata = fs::metadata(&self.output_path)
-            .with_context(|| format!("failed to inspect {}", self.output_path.display()))?;
-
-        Ok(EncodedAudio {
-            path: self.output_path.clone(),
-            format: EncoderFormat::Mp3,
-            file_name: self
-                .output_path
-                .file_name()
-                .map(|value| value.to_string_lossy().to_string())
-                .unwrap_or_else(|| "capture.mp3".to_string()),
-            byte_len: metadata.len(),
-        })
+        EncodedAudio::from_output(&self.output_path, EncoderFormat::Mp3)
     }
 }
 
@@ -385,19 +392,7 @@ impl StreamingEncoder for LameMp3Encoder {
             );
         }
 
-        let metadata = fs::metadata(&self.output_path)
-            .with_context(|| format!("failed to inspect {}", self.output_path.display()))?;
-
-        Ok(EncodedAudio {
-            path: self.output_path.clone(),
-            format: EncoderFormat::Mp3,
-            file_name: self
-                .output_path
-                .file_name()
-                .map(|value| value.to_string_lossy().to_string())
-                .unwrap_or_else(|| "capture.mp3".to_string()),
-            byte_len: metadata.len(),
-        })
+        EncodedAudio::from_output(&self.output_path, EncoderFormat::Mp3)
     }
 }
 
@@ -441,19 +436,7 @@ impl StreamingEncoder for WavEncoder {
         let this = *self;
         this.writer.finalize()?;
 
-        let metadata = fs::metadata(&this.output_path)
-            .with_context(|| format!("failed to inspect {}", this.output_path.display()))?;
-
-        Ok(EncodedAudio {
-            path: this.output_path.clone(),
-            format: EncoderFormat::Wav,
-            file_name: this
-                .output_path
-                .file_name()
-                .map(|value| value.to_string_lossy().to_string())
-                .unwrap_or_else(|| "capture.wav".to_string()),
-            byte_len: metadata.len(),
-        })
+        EncodedAudio::from_output(&this.output_path, EncoderFormat::Wav)
     }
 }
 
@@ -606,6 +589,48 @@ mod tests {
             "keep_audio=true must retain the partial output"
         );
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn encoded_audio_from_output_reads_size_and_name() {
+        let scratch = ScratchDir::new("from-output");
+        let path = scratch.0.join("sample.wav");
+        fs::write(&path, b"12345").expect("write sample output");
+
+        let audio = EncodedAudio::from_output(&path, EncoderFormat::Wav)
+            .expect("existing output must be described");
+
+        assert_eq!(audio.path, path);
+        assert_eq!(audio.format, EncoderFormat::Wav);
+        assert_eq!(audio.file_name, "sample.wav");
+        assert_eq!(audio.byte_len, 5);
+    }
+
+    #[test]
+    fn encoded_audio_from_output_rejects_path_without_file_name() {
+        // `/` は存在するがファイル名を持たない。既定名で置き換えず明示エラーにする。
+        let error = EncodedAudio::from_output(Path::new("/"), EncoderFormat::Mp3)
+            .expect_err("a path without file name must be rejected");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("has no file name") && message.contains('/'),
+            "unexpected message: {message}"
+        );
+    }
+
+    #[test]
+    fn encoded_audio_from_output_reports_missing_file() {
+        let scratch = ScratchDir::new("from-output-missing");
+        let path = scratch.0.join("missing.mp3");
+
+        let error = EncodedAudio::from_output(&path, EncoderFormat::Mp3)
+            .expect_err("a missing output must be reported");
+
+        assert_eq!(
+            error.to_string(),
+            format!("failed to inspect {}", path.display())
+        );
     }
 
     // ---- 特性化テスト (Block 4 / 手順 20 の前に、ffmpeg / lame の外部契約を固定する) ----
