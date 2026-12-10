@@ -463,6 +463,7 @@ impl StreamingEncoder for WavEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     fn ffmpeg_bin() -> String {
@@ -659,11 +660,59 @@ mod tests {
     // 実際に子プロセスへ渡った引数列・成功時のメタデータ・失敗時のエラー文言を観測する。
     // 実機の ffmpeg / lame には依存しない (ignored ではない)。
 
+    /// 偽ツールのパス。実行権限が無ければ、原因が分かるメッセージで明示的に失敗する
+    /// (チェックアウト方法によっては実行ビットが失われ、起動時の "Permission denied" だけでは
+    /// 原因が分かりにくいため)。
     fn fake_piped_tool() -> String {
-        format!(
+        let path = format!(
             "{}/tests/support/fake_piped_tool.sh",
             env!("CARGO_MANIFEST_DIR")
-        )
+        );
+        require_executable(Path::new(&path));
+        path
+    }
+
+    fn require_executable(path: &Path) {
+        let mode = fs::metadata(path)
+            .unwrap_or_else(|error| panic!("偽ツールを参照できない: {}: {error}", path.display()))
+            .permissions()
+            .mode();
+        assert!(
+            mode & 0o111 != 0,
+            "偽ツールに実行権限がない: {} (mode {:o})。chmod +x するか、git の実行ビット (100755) を確認する",
+            path.display(),
+            mode & 0o7777
+        );
+    }
+
+    #[test]
+    fn require_executable_rejects_file_without_execute_bit() {
+        let scratch = ScratchDir::new("exec-bit-missing");
+        let path = scratch.0.join("tool.sh");
+        fs::write(&path, "#!/bin/sh\n").expect("write tool");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        let result = std::panic::catch_unwind(|| require_executable(&path));
+
+        let payload = result.expect_err("a file without execute bit must be rejected");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.contains("偽ツールに実行権限がない"),
+            "unexpected panic message: {message}"
+        );
+    }
+
+    #[test]
+    fn require_executable_accepts_executable_file() {
+        let scratch = ScratchDir::new("exec-bit-present");
+        let path = scratch.0.join("tool.sh");
+        fs::write(&path, "#!/bin/sh\n").expect("write tool");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+        require_executable(&path);
     }
 
     /// 偽ツールの出力・引数記録・モード指定ファイルを置く一時ディレクトリ。Drop で削除する。
