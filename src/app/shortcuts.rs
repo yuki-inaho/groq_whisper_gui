@@ -99,6 +99,8 @@ fn start_backend_with(
 pub(super) struct KeyboardHealth {
     live: usize,
     route: Route,
+    /// 起動時の経路をまだログに出していない間は true。経路の遷移ログを出した時点で false。
+    startup_pending: bool,
 }
 
 impl KeyboardHealth {
@@ -107,6 +109,21 @@ impl KeyboardHealth {
         Self {
             live: 0,
             route: Route::Window,
+            startup_pending: true,
+        }
+    }
+
+    /// 起動直後に 1 回だけ、経路がウィンドウのままならそのログを返す。
+    /// `apply` は経路が「変わった」ときしかログを出さないので、キーボード 0 台で始まると
+    /// 何も出ず、evdev を有効化したのにウィンドウ経路で動いていることに気づけない。
+    pub(super) fn report_startup(&mut self) -> Vec<String> {
+        if !std::mem::take(&mut self.startup_pending) {
+            return Vec::new();
+        }
+        match self.route {
+            Route::Window => vec![route_transition_log(Route::Window, self.live)],
+            // evdev へ移った時点で遷移ログを出して `startup_pending` は下りているので、ここへは来ない。
+            Route::Evdev => Vec::new(),
         }
     }
 
@@ -143,6 +160,7 @@ impl KeyboardHealth {
         };
         if route != self.route {
             self.route = route;
+            self.startup_pending = false;
             logs.push(route_transition_log(route, self.live));
         }
         logs
@@ -378,6 +396,48 @@ mod tests {
         let hotkey = raw_hotkey(Key::Space, Instant::now());
         assert!(health.apply(&KeyboardEvent::Hotkey(hotkey)).is_empty());
         assert_eq!(health.live(), 0);
+    }
+
+    // ---- 起動時の経路ログ (Block 2 監査 W1) ----
+
+    #[test]
+    fn startup_with_zero_keyboards_logs_window_route_once() {
+        let mut health = KeyboardHealth::new();
+        // 初回フレームでキューのイベントを反映した後 (0 台なのでイベントなし)。
+        let first = health.report_startup();
+        assert_eq!(
+            first,
+            vec![route_transition_log(Route::Window, 0)],
+            "the window route must be reported at startup"
+        );
+        assert!(first[0].contains("`input` グループ"), "{}", first[0]);
+        // 以降のフレームでは繰り返さない。
+        assert!(health.report_startup().is_empty());
+        assert_eq!(health.route(), Route::Window);
+    }
+
+    #[test]
+    fn startup_with_keyboards_logs_evdev_route() {
+        let mut health = KeyboardHealth::new();
+        let applied = health.apply(&attached("Kbd", "event3"));
+        assert_eq!(applied.len(), 2, "attach + evdev transition: {applied:?}");
+        assert_eq!(applied[1], "ショートカット経路: evdev（監視 1 台）");
+        // 遷移ログを出し済みなので、ウィンドウ経路のログは出さない。
+        assert!(health.report_startup().is_empty());
+        assert_eq!(health.route(), Route::Evdev);
+    }
+
+    #[test]
+    fn startup_does_not_repeat_window_log_after_a_transition() {
+        let mut health = KeyboardHealth::new();
+        // 初回フレームに「接続→切断」が入っていた場合: 遷移ログ (evdev→ウィンドウ) が既に出ている。
+        health.apply(&attached("Kbd", "event3"));
+        health.apply(&detached("Kbd", "event3", "gone"));
+        assert_eq!(health.route(), Route::Window);
+        assert!(
+            health.report_startup().is_empty(),
+            "no duplicate window log"
+        );
     }
 
     // ---- select_shortcuts ----
