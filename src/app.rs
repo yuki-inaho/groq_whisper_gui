@@ -2,6 +2,7 @@ use crate::audio::{
     self, AudioCaptureRequest, CompletedRecording, InputDeviceInfo, RecordingSession,
 };
 use crate::config::{AppConfig, GpuOffloadMode, UiMode, WHISPER_MODEL_V3, WHISPER_MODEL_V3_TURBO};
+use crate::copy_guard::{CopyGuard, CopyRequestDecision, SuccessCopy};
 use crate::encoder::EncodedAudio;
 use crate::hotkey_listener::RawHotkey;
 use crate::persistence::{self, LastResultRecord, StoredAppState};
@@ -26,6 +27,9 @@ pub struct VoiceDeskApp {
     result_index: Option<u64>,
     status: UiStatus,
     transcript_text: String,
+    copy_guard: CopyGuard,
+    /// 実行中の転写ジョブ（録音確定〜JobFinished）。コピー保留の「転写中」判定に使う。
+    in_flight_jobs: InFlightJobs,
     debug_lines: Vec<String>,
     show_settings: bool,
     session_usage: SessionUsage,
@@ -63,6 +67,9 @@ enum AppMessage {
     // 250 バイト程度あるため、`Stage(String)` (~24 バイト) との variant サイズ差
     // を抑える目的で `Box` で間接参照する (clippy::large_enum_variant 対策)。
     JobFinished(Result<Box<CompletedJob>, String>),
+    /// 転写ワーカーが `JobFinished` を送らずに終了した（panic 等）。
+    /// コピー保留の状態だけを片付け、`UiStatus` は変更しない。
+    JobAborted,
 }
 
 #[derive(Debug)]
@@ -70,6 +77,52 @@ struct CompletedJob {
     recording: CompletedRecording,
     transcript: TranscriptionResult,
     model: String,
+}
+
+/// 実行中の転写ジョブ数。`UiStatus` の表示上書きに影響されない、コピー保留判定専用の状態。
+///
+/// 並行ジョブでも件数で数えるため、先行ジョブが終了しても後続ジョブが残る間は
+/// 転写中と判定する（全ジョブ終了まで保つ）。
+#[derive(Debug, Default)]
+struct InFlightJobs(usize);
+
+impl InFlightJobs {
+    fn start(&mut self) {
+        self.0 += 1;
+    }
+
+    fn finish(&mut self) {
+        self.0 = self.0.saturating_sub(1);
+    }
+
+    fn is_active(&self) -> bool {
+        self.0 > 0
+    }
+}
+
+/// 転写ワーカーが `JobFinished` を送らずに終了（panic 等）したとき、Drop で
+/// `AppMessage::JobAborted` を送る番兵。正常終了時は `disarm` で送信を無効化する。
+struct JobAbortGuard {
+    tx: Option<Sender<AppMessage>>,
+}
+
+impl JobAbortGuard {
+    fn new(tx: Sender<AppMessage>) -> Self {
+        Self { tx: Some(tx) }
+    }
+
+    /// ジョブが `JobFinished` を送り終えた後に呼び、Drop での `JobAborted` 送信を無効化する。
+    fn disarm(mut self) {
+        self.tx = None;
+    }
+}
+
+impl Drop for JobAbortGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(AppMessage::JobAborted);
+        }
+    }
 }
 
 impl VoiceDeskApp {
@@ -93,6 +146,8 @@ impl VoiceDeskApp {
             result_index: None,
             status: UiStatus::Idle,
             transcript_text: String::new(),
+            copy_guard: CopyGuard::default(),
+            in_flight_jobs: InFlightJobs::default(),
             debug_lines: Vec::new(),
             show_settings: false,
             session_usage: SessionUsage::default(),
@@ -165,13 +220,35 @@ impl VoiceDeskApp {
                 AppMessage::Log(message) => {
                     self.append_log(message);
                 }
-                AppMessage::JobFinished(result) => match result {
-                    Ok(job) => self.handle_completed_job(*job),
-                    Err(error) => {
-                        self.status = UiStatus::Error(error.clone());
-                        self.append_log(format!("エラー: {error}"));
+                AppMessage::JobFinished(result) => {
+                    // Ok / Err のどちらも転写ジョブの終了。
+                    self.in_flight_jobs.finish();
+                    match result {
+                        Ok(job) => self.handle_completed_job(*job),
+                        Err(error) => {
+                            self.status = UiStatus::Error(error.clone());
+                            self.append_log(format!("エラー: {error}"));
+                            if self.copy_guard.resolve_failure() {
+                                self.append_log(
+                                    "転写に失敗したため、予約していたコピーを取り消しました（前回の結果はコピーしません）。".to_string(),
+                                );
+                            }
+                        }
                     }
-                },
+                }
+                AppMessage::JobAborted => {
+                    // `UiStatus` は変更しない（異常終了時の表示挙動は従来どおり）。
+                    // コピー保留の状態（実行中件数・予約）だけを片付ける。
+                    self.in_flight_jobs.finish();
+                    self.append_log(
+                        "転写処理が異常終了しました（JobFinished 未受信）。".to_string(),
+                    );
+                    if self.copy_guard.resolve_failure() {
+                        self.append_log(
+                            "転写処理が異常終了したため、予約していたコピーを取り消しました（前回の結果はコピーしません）。".to_string(),
+                        );
+                    }
+                }
             }
         }
     }
@@ -185,11 +262,14 @@ impl VoiceDeskApp {
         // 成功した CompletedJob だけがここへ到達する。転写失敗や手動コピーでは進めない。
         self.result_index = Some(advance_result_index(self.result_index));
 
-        let copied_to_clipboard = if self.config.copy_to_clipboard {
-            self.copy_text_to_clipboard(&job.transcript.text)
-        } else {
-            false
-        };
+        let success_copy = self
+            .copy_guard
+            .resolve_success(self.config.copy_to_clipboard);
+        if success_copy == SuccessCopy::Reserved {
+            self.append_log("予約していたコピーを新しい転写結果で実行します。".to_string());
+        }
+        let copied_to_clipboard =
+            success_copy.should_copy() && self.copy_text_to_clipboard(&job.transcript.text);
 
         let audio_path = if self.config.keep_audio {
             Some(job.recording.encoded_audio.path.clone())
@@ -256,6 +336,49 @@ impl VoiceDeskApp {
                 self.append_log(format!("クリップボード初期化失敗: {error}"));
                 false
             }
+        }
+    }
+
+    /// 「クリップボードへコピー」ボタンの押下を処理する。転写中のコピーを保留するかは
+    /// `CopyGuard` が判定する。保留時は前回の結果をコピーせず、状態表示も変えない。
+    fn request_manual_copy(&mut self) {
+        match self
+            .copy_guard
+            .request_copy(self.in_flight_jobs.is_active())
+        {
+            CopyRequestDecision::CopyNow => {
+                let text = self.transcript_text.clone();
+                if self.copy_text_to_clipboard(&text) {
+                    self.status = UiStatus::Success(
+                        "直前の文字起こしをクリップボードへコピーしました。".to_string(),
+                    );
+                    self.append_log(
+                        "直前の文字起こしをクリップボードへコピーしました。".to_string(),
+                    );
+                }
+            }
+            CopyRequestDecision::Defer => {
+                self.append_log(
+                    "転写中のためコピーを予約しました。完了後に新しい結果をコピーします。"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    /// 「転写中のコピーは完了まで保留」トグルを変更する。状態は永続化しない。
+    /// OFF にして予約を取り消した場合は、旧結果へ fallback しないことをログへ明示する。
+    fn set_copy_guard_enabled(&mut self, enabled: bool) {
+        let cancelled_pending = self.copy_guard.set_enabled(enabled);
+        self.append_log(format!(
+            "転写中のコピー保留: {}",
+            if enabled { "ON" } else { "OFF" }
+        ));
+        if cancelled_pending {
+            self.append_log(
+                "トグル OFF により予約していたコピーを取り消しました（前回の結果はコピーしません）。"
+                    .to_string(),
+            );
         }
     }
 
@@ -370,6 +493,7 @@ impl VoiceDeskApp {
         let transcriber_config = self.config.transcriber_config();
         let keep_audio = self.config.keep_audio;
 
+        self.in_flight_jobs.start();
         self.status = UiStatus::Processing("録音停止。音声ファイルを確定しています。".to_string());
 
         // `RecordingSession` holds a `cpal::Stream`, which is `!Send` on ALSA/
@@ -387,12 +511,12 @@ impl VoiceDeskApp {
         };
 
         std::thread::spawn(move || {
-            finish_transcription_job(
+            run_transcription_worker(
                 recording,
                 transcriber_config,
                 keep_audio,
                 transcriber::transcribe_file,
-                &tx,
+                tx,
             );
         });
     }
@@ -578,17 +702,18 @@ impl VoiceDeskApp {
                     .on_hover_text("直前の文字起こし結果をクリップボードへコピーします。")
                     .clicked()
                 {
-                    let text = self.transcript_text.clone();
-                    if self.copy_text_to_clipboard(&text) {
-                        self.status = UiStatus::Success(
-                            "直前の文字起こしをクリップボードへコピーしました。".to_string(),
-                        );
-                        self.append_log(
-                            "直前の文字起こしをクリップボードへコピーしました。".to_string(),
-                        );
-                    }
+                    self.request_manual_copy();
                 }
             });
+
+            let copy_guard_row = draw_copy_guard_row(
+                ui,
+                self.copy_guard.is_enabled(),
+                self.copy_guard.is_pending(),
+            );
+            if let Some(enabled) = copy_guard_row.inner {
+                self.set_copy_guard_enabled(enabled);
+            }
 
             ui.separator();
             draw_status_indicator(ui, self.smoothed_level, self.result_index, &status_text);
@@ -917,6 +1042,22 @@ fn finish_transcription_job<F>(
     let _ = tx.send(AppMessage::JobFinished(result));
 }
 
+/// 転写ワーカースレッドの本体。panic 等で `JobFinished` を送れずに終了しても、
+/// `JobAbortGuard` の Drop が `JobAborted` で通知する。
+fn run_transcription_worker<F>(
+    recording: CompletedRecording,
+    transcriber_config: Option<TranscriberConfig>,
+    keep_audio: bool,
+    transcribe: F,
+    tx: Sender<AppMessage>,
+) where
+    F: FnOnce(&TranscriberConfig, &EncodedAudio) -> anyhow::Result<TranscriptionResult>,
+{
+    let guard = JobAbortGuard::new(tx.clone());
+    finish_transcription_job(recording, transcriber_config, keep_audio, transcribe, &tx);
+    guard.disarm();
+}
+
 fn cleanup_audio_file(path: &Path) -> std::io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -1119,6 +1260,31 @@ fn draw_status_indicator(
 struct StatusIndicatorRects {
     status: egui::Rect,
     result: egui::Rect,
+}
+
+/// 「転写中のコピーは完了まで保留」トグル行を描画する。
+/// 状態は持たず、操作結果だけを返す（状態更新は呼び出し側）。
+/// `pending` が真のとき、コピー予約中であることを同じ行に表示する。
+///
+/// 戻り値の `inner` はチェックボックスが操作されたときの新しい値（操作がなければ
+/// `None`）、`response.rect` は行全体の矩形。
+fn draw_copy_guard_row(
+    ui: &mut egui::Ui,
+    mut enabled: bool,
+    pending: bool,
+) -> egui::InnerResponse<Option<bool>> {
+    ui.horizontal(|ui| {
+        let toggled = ui
+            .checkbox(&mut enabled, "転写中のコピーは完了まで保留")
+            .on_hover_text(
+                "ON のとき、文字起こし中のコピー操作は前回の結果をコピーせず、完了後に新しい結果をコピーします。",
+            )
+            .changed();
+        if pending {
+            ui.label("コピー予約中（完了後にコピー）");
+        }
+        toggled.then_some(enabled)
+    })
 }
 
 fn level_color(level: f32) -> egui::Color32 {
@@ -1383,6 +1549,85 @@ mod tests {
         assert_eq!(completed.transcript.request_id.as_deref(), Some("req_test"));
     }
 
+    /// 本番と同じ `run_transcription_worker` を別スレッドで実行し、
+    /// スレッドの終了結果と送信されたメッセージを返す。
+    fn run_guarded_worker<F>(
+        label: &str,
+        transcribe: F,
+    ) -> (std::thread::Result<()>, Vec<AppMessage>)
+    where
+        F: FnOnce(&TranscriberConfig, &EncodedAudio) -> anyhow::Result<TranscriptionResult>
+            + Send
+            + 'static,
+    {
+        let path = temp_audio_path(label);
+        let (tx, rx) = unbounded();
+        let worker_path = path.clone();
+        let outcome = std::thread::spawn(move || {
+            run_transcription_worker(
+                sample_recording(&worker_path),
+                Some(test_transcriber_config()),
+                false,
+                transcribe,
+                tx,
+            );
+        })
+        .join();
+        let _ = fs::remove_file(&path);
+        (outcome, rx.try_iter().collect())
+    }
+
+    #[test]
+    fn abort_guard_reports_when_worker_panics() {
+        let (outcome, messages) =
+            run_guarded_worker("abort-panic", |_, _| panic!("mock worker panic"));
+
+        let payload = outcome.expect_err("worker must panic");
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"mock worker panic"),
+            "the panic must come from the mock transcriber"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| matches!(message, AppMessage::JobFinished(_))),
+            "a panicked worker must not report JobFinished"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, AppMessage::JobAborted)),
+            "a panicked worker must report JobAborted"
+        );
+    }
+
+    #[test]
+    fn abort_guard_is_silent_when_job_finishes() {
+        let (outcome, messages) = run_guarded_worker("abort-silent", |_, _| {
+            Ok(TranscriptionResult {
+                text: "テスト".to_string(),
+                request_id: None,
+                raw_response: None,
+                elapsed: Duration::from_millis(5),
+            })
+        });
+
+        assert!(outcome.is_ok(), "a finished worker must not panic");
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, AppMessage::JobFinished(Ok(_)))),
+            "a finished worker must report JobFinished(Ok)"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| matches!(message, AppMessage::JobAborted)),
+            "a finished worker must not report JobAborted"
+        );
+    }
+
     #[test]
     fn result_index_starts_at_zero_and_increments_per_successful_result() {
         let first = advance_result_index(None);
@@ -1462,6 +1707,84 @@ mod tests {
             "result badge must stay inside the window: {:?}",
             rects.result
         );
+    }
+
+    /// トグル行（コピー予約中の表示つき）を幅 `window_width` のウィンドウで描画し、
+    /// 行の右端 x 座標を返す。
+    fn copy_guard_row_right_edge(ctx: &egui::Context, window_width: f32) -> f32 {
+        let mut rect = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(window_width, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rect = Some(draw_copy_guard_row(ui, true, true).response.rect);
+                });
+            },
+        );
+
+        rect.expect("copy guard row must be laid out").right()
+    }
+
+    #[test]
+    fn copy_guard_row_fits_minimum_window_width_while_pending() {
+        // `main.rs` の `with_min_inner_size` と同じ最小ウィンドウ幅。
+        const MIN_WINDOW_WIDTH: f32 = 430.0;
+
+        // 既定フォントは日本語グリフを持たず、幅を過小評価し得るため参考条件。
+        let default_ctx = egui::Context::default();
+        let default_right = copy_guard_row_right_edge(&default_ctx, MIN_WINDOW_WIDTH);
+
+        // 実アプリと同じ余白・日本語フォント。フォントが見つからない環境では、
+        // 余白だけが実アプリと同じ条件になる（`loaded_font` が `None`）。
+        let app_ctx = egui::Context::default();
+        let loaded_font = crate::ui::configure(&app_ctx);
+        let app_right = copy_guard_row_right_edge(&app_ctx, MIN_WINDOW_WIDTH);
+
+        assert!(
+            default_right <= MIN_WINDOW_WIDTH,
+            "copy guard row overflows with default fonts: right={default_right}"
+        );
+        assert!(
+            app_right <= MIN_WINDOW_WIDTH,
+            "copy guard row overflows with app style: right={app_right}, font={loaded_font:?}"
+        );
+    }
+
+    #[test]
+    fn in_flight_jobs_starts_inactive() {
+        assert!(!InFlightJobs::default().is_active());
+    }
+
+    #[test]
+    fn in_flight_jobs_stays_active_until_all_jobs_finish() {
+        let mut jobs = InFlightJobs::default();
+        jobs.start();
+        jobs.start();
+        assert!(jobs.is_active());
+
+        jobs.finish();
+        assert!(jobs.is_active(), "one job is still in flight");
+
+        jobs.finish();
+        assert!(!jobs.is_active());
+    }
+
+    #[test]
+    fn in_flight_jobs_finish_without_start_does_not_underflow() {
+        let mut jobs = InFlightJobs::default();
+        jobs.finish();
+        assert!(!jobs.is_active());
+
+        jobs.start();
+        assert!(jobs.is_active());
+        jobs.finish();
+        assert!(!jobs.is_active());
     }
 
     #[test]
