@@ -4,7 +4,7 @@ use crate::audio::{
 use crate::config::{AppConfig, GpuOffloadMode, UiMode, WHISPER_MODEL_V3, WHISPER_MODEL_V3_TURBO};
 use crate::copy_guard::{CopyGuard, CopyRequestDecision, SuccessCopy};
 use crate::encoder::EncodedAudio;
-use crate::hotkey_listener::RawHotkey;
+use crate::hotkey_listener::{KeyboardEvent, KeyboardListener, RawHotkey};
 use crate::persistence::{self, LastResultRecord, StoredAppState};
 use crate::transcriber::{self, TranscriberConfig, TranscriptionResult};
 use crate::usage::{self, SessionUsage};
@@ -35,7 +35,7 @@ pub struct VoiceDeskApp {
     session_usage: SessionUsage,
     show_exit_summary: bool,
     exit_confirmed: bool,
-    hotkey_rx: Option<Receiver<RawHotkey>>,
+    hotkey_listener: Option<KeyboardListener>,
     tx: Sender<AppMessage>,
     rx: Receiver<AppMessage>,
 }
@@ -153,7 +153,7 @@ impl VoiceDeskApp {
             session_usage: SessionUsage::default(),
             show_exit_summary: false,
             exit_confirmed: false,
-            hotkey_rx: None,
+            hotkey_listener: None,
             tx,
             rx,
         };
@@ -194,11 +194,9 @@ impl VoiceDeskApp {
         // (暗黙 fallback 禁止)。
         match crate::hotkey_listener::spawn_keyboard_listener() {
             Ok(listener) => {
-                app.append_log(format!(
-                    "IME 非依存ショートカット(evdev)を有効化。監視デバイス: {}",
-                    listener.device_names.join(", ")
-                ));
-                app.hotkey_rx = Some(listener.receiver);
+                // 監視中のキーボードは Attached/Detached イベントとして届き、ログへ出る。
+                app.append_log("IME 非依存ショートカット(evdev)を有効化しました。".to_string());
+                app.hotkey_listener = Some(listener);
             }
             Err(error) => {
                 app.append_log(format!(
@@ -533,7 +531,7 @@ impl VoiceDeskApp {
         // evdev が有効なときはそれを唯一のショートカット源とし、egui イベント経路は
         // 使わない (半角モードで二重発火しないようにするため)。evdev が無効なときだけ
         // egui イベント経路へ明示的に切り替える (暗黙 fallback 禁止)。
-        if self.hotkey_rx.is_some() {
+        if self.hotkey_listener.is_some() {
             self.process_global_hotkeys(ctx);
         } else {
             self.handle_shortcuts(ctx);
@@ -543,10 +541,28 @@ impl VoiceDeskApp {
     /// evdev 経路。自ウィンドウにフォーカスがある時のみ発火させ、グローバル誤爆を防ぐ。
     /// フォーカス有無に関わらずキューは drain し、非フォーカス時の押下は破棄する。
     fn process_global_hotkeys(&mut self, ctx: &egui::Context) {
-        let pending: Vec<RawHotkey> = match &self.hotkey_rx {
-            Some(rx) => rx.try_iter().collect(),
+        let events: Vec<KeyboardEvent> = match &self.hotkey_listener {
+            Some(listener) => listener.receiver().try_iter().collect(),
             None => return,
         };
+
+        // 暫定: 接続状況は文言付きで app ログへ流すだけ。経路制御と UI 表示は Block 2。
+        let mut pending: Vec<RawHotkey> = Vec::new();
+        for event in events {
+            match event {
+                KeyboardEvent::Hotkey(hotkey) => pending.push(hotkey),
+                KeyboardEvent::Attached { name, path } => {
+                    self.append_log(format!("キーボード監視開始: {name} ({})", path.display()))
+                }
+                KeyboardEvent::Detached { name, path, reason } => self.append_log(format!(
+                    "キーボード監視終了: {name} ({}): {reason}",
+                    path.display()
+                )),
+                KeyboardEvent::ScanFailed { reason } => {
+                    self.append_log(format!("入力デバイスの走査に失敗: {reason}"))
+                }
+            }
+        }
 
         if !ctx.input(|input| input.focused) {
             return;
