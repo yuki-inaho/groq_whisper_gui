@@ -6,7 +6,7 @@
 //!
 //! プライバシー: 利用者の打鍵の内容はログ・stderr へ出さない (件数とデバイス名のみ)。
 
-use crate::hotkey::HotkeySet;
+use crate::hotkey::{HotkeyAction, HotkeySet};
 use crate::hotkey_listener::{self, KeyboardEvent, KeyboardListener, RawHotkey};
 use anyhow::Result;
 use eframe::egui;
@@ -250,10 +250,26 @@ pub(super) fn shortcut_status_text(
     }
 }
 
-/// ショートカットとして処理するキーか (終了キー、または割り当て済みのホットキー)。
-/// 描画前の `reserve_shortcut_keys` と、実行側の `dispatch_shortcut` が同じ判定を使う。
-pub(super) fn is_shortcut(hotkeys: &HotkeySet, key: egui::Key, modifiers: egui::Modifiers) -> bool {
-    is_quit_key(key) || hotkeys.trigger(key, modifiers).is_some()
+/// ショートカットとして処理するキーの分類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShortcutAction {
+    /// 終了キー (Esc / Q)。修飾キーに関係なく、ホットキーの設定とも独立。
+    Quit,
+    /// 割り当て済みのホットキー。
+    Hotkey(HotkeyAction),
+}
+
+/// キーを分類する。描画前の `reserve_shortcut_keys` と実行側の `dispatch_shortcut` が
+/// 同じこの関数を使うので、「ウィジェットへ渡さないキー」と「実行するキー」は常に一致する。
+pub(super) fn classify_shortcut(
+    hotkeys: &HotkeySet,
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+) -> Option<ShortcutAction> {
+    if is_quit_key(key) {
+        return Some(ShortcutAction::Quit);
+    }
+    hotkeys.trigger(key, modifiers).map(ShortcutAction::Hotkey)
 }
 
 /// ショートカットのキー押下を egui のウィジェットへ渡さない (RC-3)。
@@ -268,14 +284,14 @@ pub(super) fn reserve_shortcut_keys(ctx: &egui::Context, hotkeys: &HotkeySet) {
             !matches!(
                 event,
                 egui::Event::Key { key, pressed: true, modifiers, .. }
-                    if is_shortcut(hotkeys, *key, *modifiers)
+                    if classify_shortcut(hotkeys, *key, *modifiers).is_some()
             )
         });
     });
 }
 
 /// 終了キー (Esc / Q)。ホットキーの設定にかかわらず常に有効。
-pub(super) fn is_quit_key(key: egui::Key) -> bool {
+fn is_quit_key(key: egui::Key) -> bool {
     matches!(key, egui::Key::Escape | egui::Key::Q)
 }
 
@@ -603,6 +619,64 @@ mod tests {
         assert!(is_quit_key(egui::Key::Escape));
         assert!(is_quit_key(egui::Key::Q));
         assert!(!is_quit_key(egui::Key::Space));
+    }
+
+    // ---- classify_shortcut (Block 2 監査 N1) ----
+
+    #[test]
+    fn classify_quit_keys_regardless_of_modifiers() {
+        let hotkeys = plain_space_toggle();
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            classify_shortcut(&hotkeys, Key::Escape, Modifiers::default()),
+            Some(ShortcutAction::Quit)
+        );
+        assert_eq!(
+            classify_shortcut(&hotkeys, Key::Q, ctrl),
+            Some(ShortcutAction::Quit)
+        );
+    }
+
+    #[test]
+    fn classify_maps_bound_keys_to_their_hotkey_action() {
+        let toggle = plain_space_toggle();
+        assert_eq!(
+            classify_shortcut(&toggle, Key::Space, Modifiers::default()),
+            Some(ShortcutAction::Hotkey(HotkeyAction::Toggle))
+        );
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::default()
+        };
+        let split = HotkeySet::from_strings(None, Some("Ctrl+S"), Some("Ctrl+E")).expect("hotkeys");
+        assert_eq!(
+            classify_shortcut(&split, Key::S, ctrl),
+            Some(ShortcutAction::Hotkey(HotkeyAction::Start))
+        );
+        assert_eq!(
+            classify_shortcut(&split, Key::E, ctrl),
+            Some(ShortcutAction::Hotkey(HotkeyAction::Stop))
+        );
+    }
+
+    #[test]
+    fn classify_ignores_unbound_keys_and_mismatched_modifiers() {
+        let hotkeys = plain_space_toggle();
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            classify_shortcut(&hotkeys, Key::Enter, Modifiers::default()),
+            None
+        );
+        assert_eq!(classify_shortcut(&hotkeys, Key::Space, shift), None);
     }
 
     // ---- reserve_shortcut_keys (headless egui) ----
