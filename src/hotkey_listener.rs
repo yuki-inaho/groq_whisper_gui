@@ -723,6 +723,7 @@ mod tests {
     use crossbeam_channel::TryRecvError;
     use eframe::egui::Key;
     use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Mutex, MutexGuard};
 
     #[test]
@@ -960,8 +961,25 @@ mod tests {
         Ok(vec![KeyInput { code, value: 1 }])
     }
 
+    /// 生きている `FakeReader` の数を数える (破棄されたリーダーは数えない)。
+    struct ReaderCount(Arc<AtomicUsize>);
+
+    impl ReaderCount {
+        fn track(counter: &Arc<AtomicUsize>) -> Self {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::clone(counter))
+        }
+    }
+
+    impl Drop for ReaderCount {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     struct FakeReader {
         batches: Receiver<KeyBatch>,
+        _alive: ReaderCount,
     }
 
     impl KeyReader for FakeReader {
@@ -987,7 +1005,10 @@ mod tests {
     }
 
     struct FakeNode {
+        /// スキャンが報告する inode。
         id: NodeId,
+        /// 指定すると、`open` が返す (開いた fd の) inode だけをこの値に上書きする。
+        open_id: Option<NodeId>,
         kind: FakeNodeKind,
     }
 
@@ -996,6 +1017,7 @@ mod tests {
         nodes: BTreeMap<PathBuf, FakeNode>,
         scan_failure: Option<String>,
         open_calls: HashMap<PathBuf, usize>,
+        live_readers: Arc<AtomicUsize>,
     }
 
     /// テストと `FakeSource` が共有する「/dev/input の中身」。
@@ -1008,7 +1030,32 @@ mod tests {
         }
 
         fn set_node(&self, name: &str, id: NodeId, kind: FakeNodeKind) {
-            self.state().nodes.insert(node(name), FakeNode { id, kind });
+            let open_id = None;
+            self.state()
+                .nodes
+                .insert(node(name), FakeNode { id, open_id, kind });
+        }
+
+        /// スキャンが報告する inode だけを変える (ノード自体は同じ)。
+        fn set_scan_id(&self, name: &str, id: NodeId) {
+            self.state()
+                .nodes
+                .get_mut(&node(name))
+                .expect("node exists")
+                .id = id;
+        }
+
+        /// `open` が返す inode だけを上書きする (スキャンと open の間の入れ替わりの再現用)。
+        fn override_open_id(&self, name: &str, id: NodeId) {
+            self.state()
+                .nodes
+                .get_mut(&node(name))
+                .expect("node exists")
+                .open_id = Some(id);
+        }
+
+        fn live_readers(&self) -> usize {
+            self.state().live_readers.load(Ordering::SeqCst)
         }
 
         /// キーボードを接続する。同じ `name` に別の `id` で呼ぶと、ノードの入れ替わりになる。
@@ -1097,9 +1144,10 @@ mod tests {
                     batches,
                 } => Ok(Some(OpenedKeyboard {
                     name: name.clone(),
-                    node: node.id,
+                    node: node.open_id.unwrap_or(node.id),
                     reader: FakeReader {
                         batches: batches.clone(),
+                        _alive: ReaderCount::track(&state.live_readers),
                     },
                     held_keys: held.clone(),
                 })),
@@ -1306,6 +1354,37 @@ mod tests {
             1,
             "same node must not be reopened within REOPEN_BACKOFF"
         );
+    }
+
+    /// 監視スレッドが同じ (path, inode) のキーボードを 2 回 open しても、`Attached` は 1 回・
+    /// リーダーは 1 本のままであること (`record_keyboard` が false を返す経路。R3 の TOCTOU 対策)。
+    #[test]
+    fn listener_rejects_duplicate_reader_for_same_node() {
+        let world = FakeWorld::default();
+        let keys = world.connect_keyboard("event3", 100, "Fake Keyboard");
+        let (listener, probes) = spawn_fake(&world);
+        expect_attached(&listener, "Fake Keyboard", "event3");
+        assert_eq!(world.live_readers(), 1);
+
+        // スキャンは別の inode を報告して再オープンを促すが、開いた fd の inode は追跡中と同じ。
+        world.set_scan_id("event3", 101);
+        world.override_open_id("event3", 100);
+        probes.wait_scans(3);
+
+        assert!(
+            world.open_calls("event3") >= 2,
+            "the node must have been probed again"
+        );
+        assert_no_event(&listener);
+        assert_eq!(
+            world.live_readers(),
+            1,
+            "the duplicate device must be dropped, not read"
+        );
+
+        // 追跡中の 1 本は動作を続ける。
+        keys.send(press(KeyCode::KEY_SPACE)).unwrap();
+        assert_eq!(expect_hotkey(&listener).key, Key::Space);
     }
 
     #[test]
