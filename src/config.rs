@@ -43,6 +43,7 @@ Configuration sources:
 
 Hotkeys:
   - Default persisted hotkey is Space as a record toggle.
+  - Hotkeys are read from /dev/input (evdev) so they work with an IME on; the active input path is shown in the main panel.
   - Use either `--toggle-hotkey`, or both `--start-hotkey` and `--stop-hotkey`.
   - Do not mix toggle mode with separate start/stop mode.
 
@@ -59,7 +60,8 @@ Troubleshooting:
   - No microphone: check the system input device and use `--input-device` or the settings screen.
   - lame launch errors: set `--lame-path` or `GROQ_LAME_PATH`.
   - ffmpeg `Unknown encoder 'libmp3lame'`: rerun with `--mp3-encoder lame` or use a libmp3lame-enabled ffmpeg.
-  - Clipboard issues: rerun with `--disable-clipboard` and copy the text from Debug UI."#;
+  - Clipboard issues: rerun with `--disable-clipboard` and copy the text from Debug UI.
+  - Hotkeys stop responding: check the "入力:" label in the main panel; rerun with `--disable-evdev-hotkeys` to use window key events only (IME must be off)."#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 pub enum UiMode {
@@ -429,6 +431,16 @@ pub struct CliArgs {
     #[arg(
         long,
         default_value_t = false,
+        env = "GROQ_DISABLE_EVDEV_HOTKEYS",
+        hide_env_values = true,
+        help = "Use window key events only (do not read /dev/input for hotkeys)",
+        long_help = "Use window key events only (do not read /dev/input for hotkeys).\n\nBy default the app reads keyboards through evdev so hotkeys also work while an IME is in full-width mode. Use this to isolate shortcut problems, or when evdev is unavailable. With this flag hotkeys work only while the app window has focus and the IME is off. Not persisted."
+    )]
+    pub disable_evdev_hotkeys: bool,
+
+    #[arg(
+        long,
+        default_value_t = false,
         env = "GROQ_WORD_TIMESTAMPS",
         hide_env_values = true,
         help = "Request word-level timestamps",
@@ -472,6 +484,7 @@ pub struct AppConfig {
     pub show_settings_on_launch: bool,
     pub keep_audio: bool,
     pub copy_to_clipboard: bool,
+    pub disable_evdev_hotkeys: bool,
     pub word_timestamps: bool,
     pub segment_timestamps: bool,
     pub hotkeys: HotkeySet,
@@ -555,6 +568,7 @@ impl AppConfig {
             show_settings_on_launch: cli.show_settings || stored.show_settings,
             keep_audio: cli.keep_audio,
             copy_to_clipboard: !cli.disable_clipboard,
+            disable_evdev_hotkeys: cli.disable_evdev_hotkeys,
             word_timestamps: cli.word_timestamps,
             segment_timestamps: cli.segment_timestamps,
             hotkeys,
@@ -702,6 +716,36 @@ mod tests {
         let config = AppConfig::from_sources(cli, &StoredAppState::default()).unwrap();
         assert_eq!(config.mp3_encoder, Mp3EncoderBackend::Ffmpeg);
         assert_eq!(config.lame_path, "/tmp/lame");
+    }
+
+    #[test]
+    fn cli_parses_disable_evdev_hotkeys() {
+        // 既定は false (evdev を使う)
+        let cli = CliArgs::try_parse_from(["voice-app"]).expect("default args must parse");
+        assert!(!cli.disable_evdev_hotkeys);
+        let config = AppConfig::from_sources(cli, &StoredAppState::default()).unwrap();
+        assert!(!config.disable_evdev_hotkeys);
+
+        // フラグ指定で true、AppConfig へ反映される
+        let cli = CliArgs::try_parse_from(["voice-app", "--disable-evdev-hotkeys"])
+            .expect("--disable-evdev-hotkeys must be accepted");
+        assert!(cli.disable_evdev_hotkeys);
+        let config = AppConfig::from_sources(cli, &StoredAppState::default()).unwrap();
+        assert!(config.disable_evdev_hotkeys);
+
+        // 環境変数でも true になる (このフラグを読むテストはこの 1 件だけなので並列実行でも干渉しない)
+        std::env::set_var("GROQ_DISABLE_EVDEV_HOTKEYS", "true");
+        let parsed = CliArgs::try_parse_from(["voice-app"]);
+        std::env::remove_var("GROQ_DISABLE_EVDEV_HOTKEYS");
+        let cli = parsed.expect("env GROQ_DISABLE_EVDEV_HOTKEYS=true must be accepted");
+        assert!(cli.disable_evdev_hotkeys);
+
+        // 永続化対象ではない (その場限りの切り分け用フラグ)
+        let stored = serde_json::to_string(&StoredAppState::default()).unwrap();
+        assert!(
+            !stored.contains("evdev"),
+            "the flag must not be persisted: {stored}"
+        );
     }
 
     #[test]

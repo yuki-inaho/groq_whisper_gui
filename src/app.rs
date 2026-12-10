@@ -4,7 +4,7 @@ use crate::audio::{
 use crate::config::{AppConfig, GpuOffloadMode, UiMode, WHISPER_MODEL_V3, WHISPER_MODEL_V3_TURBO};
 use crate::copy_guard::{CopyGuard, CopyRequestDecision, SuccessCopy};
 use crate::encoder::EncodedAudio;
-use crate::hotkey_listener::{KeyboardEvent, KeyboardListener, RawHotkey};
+use crate::hotkey_listener::KeyboardEvent;
 use crate::persistence::{self, LastResultRecord, StoredAppState};
 use crate::transcriber::{self, TranscriberConfig, TranscriptionResult};
 use crate::usage::{self, SessionUsage};
@@ -15,7 +15,14 @@ use eframe::egui;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+mod shortcuts;
+
+use shortcuts::{
+    is_quit_key, reserve_shortcut_keys, select_shortcuts, shortcut_status_text,
+    window_keys_from_events, KeyboardHealth, ShortcutBackend,
+};
 
 pub struct VoiceDeskApp {
     config: AppConfig,
@@ -35,7 +42,8 @@ pub struct VoiceDeskApp {
     session_usage: SessionUsage,
     show_exit_summary: bool,
     exit_confirmed: bool,
-    hotkey_listener: Option<KeyboardListener>,
+    shortcut_backend: ShortcutBackend,
+    keyboard_health: KeyboardHealth,
     tx: Sender<AppMessage>,
     rx: Receiver<AppMessage>,
 }
@@ -68,7 +76,8 @@ enum AppMessage {
     // を抑える目的で `Box` で間接参照する (clippy::large_enum_variant 対策)。
     JobFinished(Result<Box<CompletedJob>, String>),
     /// 転写ワーカーが `JobFinished` を送らずに終了した（panic 等）。
-    /// コピー保留の状態だけを片付け、`UiStatus` は変更しない。
+    /// 実行中ジョブ・コピー予約を片付け、画面を Error にして録音を再開できるようにする
+    /// (`apply_job_aborted`)。
     JobAborted,
 }
 
@@ -97,6 +106,42 @@ impl InFlightJobs {
 
     fn is_active(&self) -> bool {
         self.0 > 0
+    }
+}
+
+/// 録音を開始できるか。表示 (`UiStatus`) ではなく、ドメイン状態 (録音中か・実行中ジョブ数) だけで決める。
+/// 開始できないときは、利用者へ見せる理由を返す。
+fn can_start_recording(recording: bool, jobs: &InFlightJobs) -> Result<(), &'static str> {
+    if recording {
+        Err("すでに録音中です。")
+    } else if jobs.is_active() {
+        Err("転写処理中のため録音を開始できません（完了後にもう一度押してください）。")
+    } else {
+        Ok(())
+    }
+}
+
+/// 転写ワーカーの異常終了を反映した結果。呼び出し側は `status` を表示へ、`logs` をログへ適用するだけ。
+#[derive(Debug)]
+struct JobAbortedEffects {
+    status: UiStatus,
+    logs: Vec<String>,
+}
+
+/// `AppMessage::JobAborted` を処理する: 実行中ジョブを 1 件終了し、コピー予約を取り消し、
+/// 録音を再開できる状態 (Error 表示) へ戻す。
+fn apply_job_aborted(jobs: &mut InFlightJobs, copy_guard: &mut CopyGuard) -> JobAbortedEffects {
+    jobs.finish();
+    let mut logs = vec!["転写処理が異常終了しました（JobFinished 未受信）。".to_string()];
+    if copy_guard.resolve_failure() {
+        logs.push(
+            "転写処理が異常終了したため、予約していたコピーを取り消しました（前回の結果はコピーしません）。"
+                .to_string(),
+        );
+    }
+    JobAbortedEffects {
+        status: UiStatus::Error("転写処理が異常終了しました。".to_string()),
+        logs,
     }
 }
 
@@ -135,6 +180,8 @@ impl VoiceDeskApp {
         let devices = audio::list_input_devices().unwrap_or_default();
         let selected_device = resolve_initial_device(&config, &persisted, &devices);
         let (tx, rx) = unbounded();
+        let (shortcut_backend, shortcut_logs) =
+            shortcuts::start_backend(config.disable_evdev_hotkeys);
 
         let mut app = Self {
             config,
@@ -153,7 +200,8 @@ impl VoiceDeskApp {
             session_usage: SessionUsage::default(),
             show_exit_summary: false,
             exit_confirmed: false,
-            hotkey_listener: None,
+            shortcut_backend,
+            keyboard_health: KeyboardHealth::new(),
             tx,
             rx,
         };
@@ -189,20 +237,9 @@ impl VoiceDeskApp {
             app.append_log(format!("前回転写: {}", last_result.occurred_at_local));
         }
 
-        // IME 非依存ショートカット: evdev でキーボードを直接読めるなら有効化する。
-        // 読めない場合 (権限不足等) は明示的にログを残し、egui イベント経路へ切り替える
-        // (暗黙 fallback 禁止)。
-        match crate::hotkey_listener::spawn_keyboard_listener() {
-            Ok(listener) => {
-                // 監視中のキーボードは Attached/Detached イベントとして届き、ログへ出る。
-                app.append_log("IME 非依存ショートカット(evdev)を有効化しました。".to_string());
-                app.hotkey_listener = Some(listener);
-            }
-            Err(error) => {
-                app.append_log(format!(
-                    "evdev を有効化できませんでした（{error}）。半角入力時のみ通常ショートカットが効きます。"
-                ));
-            }
+        // 入力源の選択結果 (evdev / ウィンドウ) を必ずログへ出す (暗黙 fallback 禁止)。
+        for line in shortcut_logs {
+            app.log_shortcut(line);
         }
 
         app
@@ -235,16 +272,10 @@ impl VoiceDeskApp {
                     }
                 }
                 AppMessage::JobAborted => {
-                    // `UiStatus` は変更しない（異常終了時の表示挙動は従来どおり）。
-                    // コピー保留の状態（実行中件数・予約）だけを片付ける。
-                    self.in_flight_jobs.finish();
-                    self.append_log(
-                        "転写処理が異常終了しました（JobFinished 未受信）。".to_string(),
-                    );
-                    if self.copy_guard.resolve_failure() {
-                        self.append_log(
-                            "転写処理が異常終了したため、予約していたコピーを取り消しました（前回の結果はコピーしません）。".to_string(),
-                        );
+                    let effects = apply_job_aborted(&mut self.in_flight_jobs, &mut self.copy_guard);
+                    self.status = effects.status;
+                    for line in effects.logs {
+                        self.append_log(line);
                     }
                 }
             }
@@ -451,12 +482,9 @@ impl VoiceDeskApp {
         }
     }
 
-    fn is_processing(&self) -> bool {
-        matches!(self.status, UiStatus::Processing(_))
-    }
-
     fn start_recording(&mut self) {
-        if self.recorder.is_some() || self.is_processing() {
+        if let Err(reason) = can_start_recording(self.recorder.is_some(), &self.in_flight_jobs) {
+            self.append_log(reason.to_string());
             return;
         }
 
@@ -479,10 +507,6 @@ impl VoiceDeskApp {
     }
 
     fn stop_recording(&mut self) {
-        if self.is_processing() {
-            return;
-        }
-
         let Some(session) = self.recorder.take() else {
             return;
         };
@@ -527,74 +551,55 @@ impl VoiceDeskApp {
         }
     }
 
-    fn process_hotkeys(&mut self, ctx: &egui::Context) {
-        // evdev が有効なときはそれを唯一のショートカット源とし、egui イベント経路は
-        // 使わない (半角モードで二重発火しないようにするため)。evdev が無効なときだけ
-        // egui イベント経路へ明示的に切り替える (暗黙 fallback 禁止)。
-        if self.hotkey_listener.is_some() {
-            self.process_global_hotkeys(ctx);
-        } else {
-            self.handle_shortcuts(ctx);
-        }
+    /// ショートカットの診断を app ログと stderr へ出す。デバイス名・件数・理由だけを扱い、
+    /// 利用者の打鍵の内容は出さない。
+    fn log_shortcut(&mut self, message: String) {
+        eprintln!("[groq-whisper-app] hotkey: {message}");
+        self.append_log(message);
     }
 
-    /// evdev 経路。自ウィンドウにフォーカスがある時のみ発火させ、グローバル誤爆を防ぐ。
-    /// フォーカス有無に関わらずキューは drain し、非フォーカス時の押下は破棄する。
-    fn process_global_hotkeys(&mut self, ctx: &egui::Context) {
-        let events: Vec<KeyboardEvent> = match &self.hotkey_listener {
+    /// evdev リスナーのイベントを反映し、今フレームの経路 (evdev / ウィンドウ) で実行する
+    /// キーを選んで振り分ける。経路はフレームごとにどちらか一方だけなので二重発火しない。
+    fn process_hotkeys(&mut self, ctx: &egui::Context) {
+        let events: Vec<KeyboardEvent> = match self.shortcut_backend.listener() {
             Some(listener) => listener.receiver().try_iter().collect(),
-            None => return,
+            None => Vec::new(),
         };
 
-        // 暫定: 接続状況は文言付きで app ログへ流すだけ。経路制御と UI 表示は Block 2。
-        let mut pending: Vec<RawHotkey> = Vec::new();
+        let mut evdev_keys = Vec::new();
         for event in events {
-            match event {
-                KeyboardEvent::Hotkey(hotkey) => pending.push(hotkey),
-                KeyboardEvent::Attached { name, path } => {
-                    self.append_log(format!("キーボード監視開始: {name} ({})", path.display()))
-                }
-                KeyboardEvent::Detached { name, path, reason } => self.append_log(format!(
-                    "キーボード監視終了: {name} ({}): {reason}",
-                    path.display()
-                )),
-                KeyboardEvent::ScanFailed { reason } => {
-                    self.append_log(format!("入力デバイスの走査に失敗: {reason}"))
-                }
+            if let KeyboardEvent::Hotkey(hotkey) = &event {
+                evdev_keys.push(*hotkey);
+            }
+            for line in self.keyboard_health.apply(&event) {
+                self.log_shortcut(line);
             }
         }
 
-        if !ctx.input(|input| input.focused) {
-            return;
-        }
+        let window_keys = window_keys_from_events(&ctx.input(|input| input.events.clone()));
+        let focused = ctx.input(|input| input.focused);
+        let selection = select_shortcuts(
+            self.keyboard_health.route(),
+            focused,
+            Instant::now(),
+            evdev_keys,
+            window_keys,
+        );
 
-        for hotkey in pending {
-            if self.dispatch_shortcut(ctx, hotkey.key, hotkey.modifiers) {
+        if selection.stale_dropped > 0 {
+            self.log_shortcut(format!(
+                "最小化中などに溜まった古いキー入力 {} 件を破棄しました。",
+                selection.stale_dropped
+            ));
+        }
+        for (key, modifiers) in selection.dispatch {
+            if self.dispatch_shortcut(ctx, key, modifiers) {
                 break;
             }
         }
     }
 
-    /// egui イベント経路 (evdev が使えない環境向けの明示的 fallback)。
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let events = ctx.input(|input| input.events.clone());
-        for event in events {
-            if let egui::Event::Key {
-                key,
-                pressed: true,
-                repeat: false,
-                modifiers,
-                ..
-            } = event
-            {
-                if self.dispatch_shortcut(ctx, key, modifiers) {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// 論理キー + 修飾キーをショートカット動作へ振り分ける。egui 経路と evdev 経路で
+    /// 論理キー + 修飾キーをショートカット動作へ振り分ける。evdev 経路とウィンドウ経路で
     /// 共通利用する (DRY)。同フレームの後続キーを見ない場合に true を返す。
     fn dispatch_shortcut(
         &mut self,
@@ -674,6 +679,11 @@ impl VoiceDeskApp {
         let is_recording = self.recorder.is_some();
         let status_text = self.status_text();
         let selected_device = display_device_name(self.selected_device.as_deref());
+        let shortcut_status = shortcut_status_text(
+            self.shortcut_backend.window_reason(),
+            self.keyboard_health.route(),
+            self.keyboard_health.live(),
+        );
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("音声文字起こし");
@@ -684,7 +694,7 @@ impl VoiceDeskApp {
 
             ui.add(
                 egui::Label::new(format!(
-                    "録音: {} / 終了: Esc または Q",
+                    "録音: {} / 終了: Esc または Q / {shortcut_status}",
                     self.config.hotkeys.description()
                 ))
                 .wrap(true),
@@ -698,7 +708,8 @@ impl VoiceDeskApp {
                 };
                 if ui
                     .add_enabled(
-                        !self.is_processing() || is_recording,
+                        is_recording
+                            || can_start_recording(is_recording, &self.in_flight_jobs).is_ok(),
                         egui::Button::new(record_button_label),
                     )
                     .clicked()
@@ -988,6 +999,10 @@ impl eframe::App for VoiceDeskApp {
         self.handle_close_request(ctx);
         self.process_messages();
         self.process_hotkeys(ctx);
+        // ショートカットのキー押下は、フォーカス中ボタンの「クリック」にもなって二重に動くのを
+        // 防ぐため、キー読み取りの後・描画の前にウィジェットへ渡さない (RC-3)。
+        // evdev 経路でもウィンドウには同じ押下が届くので、経路にかかわらず常に実行する。
+        reserve_shortcut_keys(ctx, &self.config.hotkeys);
 
         let raw_level = self
             .recorder
@@ -996,7 +1011,7 @@ impl eframe::App for VoiceDeskApp {
             .unwrap_or(0.0);
         self.smoothed_level = (self.smoothed_level * 0.75) + (raw_level * 0.25);
 
-        if self.recorder.is_none() && !self.is_processing() {
+        if self.recorder.is_none() && !self.in_flight_jobs.is_active() {
             self.smoothed_level *= 0.90;
         }
 
@@ -1356,10 +1371,6 @@ fn gpu_offload_label(mode: GpuOffloadMode) -> &'static str {
         GpuOffloadMode::Amf => "amf (AMD)",
         GpuOffloadMode::Vaapi => "vaapi (Linux)",
     }
-}
-
-fn is_quit_key(key: egui::Key) -> bool {
-    matches!(key, egui::Key::Escape | egui::Key::Q)
 }
 
 #[cfg(test)]
@@ -1803,11 +1814,85 @@ mod tests {
         assert!(!jobs.is_active());
     }
 
+    // ---- 録音可否 (D3) ----
+
     #[test]
-    fn quit_keys_are_escape_and_q() {
-        assert!(is_quit_key(egui::Key::Escape));
-        assert!(is_quit_key(egui::Key::Q));
-        assert!(!is_quit_key(egui::Key::Space));
+    fn recording_gate_blocks_start_while_transcribing() {
+        let mut jobs = InFlightJobs::default();
+        jobs.start();
+        assert_eq!(
+            can_start_recording(false, &jobs),
+            Err("転写処理中のため録音を開始できません（完了後にもう一度押してください）。")
+        );
+    }
+
+    #[test]
+    fn recording_gate_blocks_start_while_recording() {
+        let jobs = InFlightJobs::default();
+        assert_eq!(can_start_recording(true, &jobs), Err("すでに録音中です。"));
+    }
+
+    #[test]
+    fn recording_gate_allows_start_after_all_jobs_finish() {
+        let mut jobs = InFlightJobs::default();
+        assert_eq!(can_start_recording(false, &jobs), Ok(()));
+
+        jobs.start();
+        jobs.start();
+        jobs.finish();
+        assert!(
+            can_start_recording(false, &jobs).is_err(),
+            "one job is still in flight"
+        );
+
+        jobs.finish();
+        assert_eq!(can_start_recording(false, &jobs), Ok(()));
+    }
+
+    fn guard_with_pending_copy() -> CopyGuard {
+        let mut guard = CopyGuard::default();
+        assert_eq!(guard.request_copy(true), CopyRequestDecision::Defer);
+        guard
+    }
+
+    #[test]
+    fn job_aborted_effects_unblock_recording_and_show_error() {
+        let mut jobs = InFlightJobs::default();
+        jobs.start();
+        let mut guard = guard_with_pending_copy();
+        assert!(can_start_recording(false, &jobs).is_err());
+
+        let effects = apply_job_aborted(&mut jobs, &mut guard);
+
+        // 録音を再開でき、画面は Processing のままにならずエラーを示す (RC-2)。
+        assert_eq!(can_start_recording(false, &jobs), Ok(()));
+        assert!(
+            matches!(&effects.status, UiStatus::Error(message) if message == "転写処理が異常終了しました。"),
+            "{:?}",
+            effects.status
+        );
+        assert!(!guard.is_pending(), "the reserved copy must be cancelled");
+        assert_eq!(effects.logs.len(), 2, "{:?}", effects.logs);
+        assert!(effects.logs[0].contains("異常終了"), "{}", effects.logs[0]);
+        assert!(
+            effects.logs[1].contains("予約していたコピーを取り消しました"),
+            "{}",
+            effects.logs[1]
+        );
+    }
+
+    #[test]
+    fn job_aborted_effects_without_pending_copy_logs_only_abort() {
+        let mut jobs = InFlightJobs::default();
+        jobs.start();
+        let mut guard = CopyGuard::default();
+
+        let effects = apply_job_aborted(&mut jobs, &mut guard);
+
+        assert_eq!(effects.logs.len(), 1, "{:?}", effects.logs);
+        assert!(effects.logs[0].contains("異常終了"), "{}", effects.logs[0]);
+        assert!(matches!(effects.status, UiStatus::Error(_)));
+        assert!(!jobs.is_active());
     }
 
     #[test]
