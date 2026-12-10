@@ -561,6 +561,7 @@ impl VoiceDeskApp {
     /// evdev リスナーのイベントを反映し、今フレームの経路 (evdev / ウィンドウ) で実行する
     /// キーを選んで振り分ける。経路はフレームごとにどちらか一方だけなので二重発火しない。
     fn process_hotkeys(&mut self, ctx: &egui::Context) {
+        let evdev_active = self.shortcut_backend.listener().is_some();
         let events: Vec<KeyboardEvent> = match self.shortcut_backend.listener() {
             Some(listener) => listener.receiver().try_iter().collect(),
             None => Vec::new(),
@@ -572,6 +573,14 @@ impl VoiceDeskApp {
                 evdev_keys.push(*hotkey);
             }
             for line in self.keyboard_health.apply(&event) {
+                self.log_shortcut(line);
+            }
+        }
+        // 起動時に監視キーボードが 0 台だとイベントが 1 件も来ず、経路の遷移ログも出ない。
+        // evdev を有効化したのにウィンドウ経路で動いていることを、最初のフレームで 1 回だけ出す。
+        // (フラグ指定・evdev 利用不可の場合は起動ログで理由を出し済みなので対象外)
+        if evdev_active {
+            for line in self.keyboard_health.report_startup() {
                 self.log_shortcut(line);
             }
         }
