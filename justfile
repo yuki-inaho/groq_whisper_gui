@@ -104,12 +104,21 @@ test-ignored:
     cargo test -- --ignored --skip real_uinput --skip uinput_probe
 
 # 実 /dev/uinput の仮想キーボード (groq-whisper-e2e-kbd) の生成・破棄・再生成を実 listener が検出することを確認する (キーイベントは emit しない。/dev/uinput を開けなければ失敗し、skip しない)
-e2e-hotplug:
-    cargo test --lib -- --ignored --exact hotkey_listener::tests::real_uinput_keyboard_hotplug_is_detected --nocapture
+e2e-hotplug: (_uinput-test "hotkey_listener::tests::real_uinput_keyboard_hotplug_is_detected")
 
 # GUI の evdev 経路確認用に、仮想キーボードを 3 秒保持 → 破棄 → 1 秒待機 → 再生成 3 秒 → 破棄する (キーイベントは emit しない)
-e2e-uinput-cycle:
-    cargo test --lib -- --ignored --exact hotkey_listener::tests::uinput_probe_device_cycle --nocapture
+e2e-uinput-cycle: (_uinput-test "hotkey_listener::tests::uinput_probe_device_cycle")
+
+# 実カーネルの uinput テストを 1 件だけ実行する共通レシピ。テスト名の変更などで 0 件しか実行されなかった場合は成功扱いにせず失敗させる。
+_uinput-test name:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "cargo test --lib -- --ignored --exact {{name}} --nocapture"
+    output=$(cargo test --lib -- --ignored --exact {{name}} --nocapture 2>&1 | tee /dev/stderr)
+    if ! grep -qE "^test result: ok\. 1 passed;" <<< "$output"; then
+        echo "error: expected exactly 1 passed test for {{name}}, but it did not run (renamed or filtered out?)" >&2
+        exit 1
+    fi
 
 # リリースビルド (薄いラッパー)
 build:
