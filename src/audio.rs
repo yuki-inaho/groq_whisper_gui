@@ -277,6 +277,9 @@ mod tests {
 
     #[test]
     fn stop_measures_capture_duration_before_encoder_finalize() {
+        // 計測の起点はワーカー生成の「前」に取る。ワーカーは生成直後から眠り始めるので、
+        // 生成後に起点を取ると、その間のスケジューリング遅延ぶんだけ経過時間が下回りうる。
+        let spawned_at = Instant::now();
         let worker = thread::spawn(|| {
             thread::sleep(Duration::from_millis(200));
             Ok(EncodedAudio {
@@ -299,9 +302,8 @@ mod tests {
             input_channels: 1,
         };
 
-        let stop_started = Instant::now();
         let recording = session.stop().expect("stop mock recording");
-        let total_elapsed = stop_started.elapsed();
+        let elapsed_since_spawn = spawned_at.elapsed();
 
         assert!(
             recording.duration < Duration::from_millis(150),
@@ -309,8 +311,8 @@ mod tests {
             recording.duration
         );
         assert!(
-            total_elapsed >= Duration::from_millis(200),
-            "test worker must actually delay finalization: {total_elapsed:?}"
+            elapsed_since_spawn >= Duration::from_millis(200),
+            "test worker must actually delay finalization: {elapsed_since_spawn:?}"
         );
         assert_eq!(recording.captured_samples, 1_600);
     }
