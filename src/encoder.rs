@@ -183,10 +183,78 @@ fn next_output_path(temp_dir: &Path, extension: &str) -> PathBuf {
     temp_dir.join(format!("capture_{stamp}.{extension}"))
 }
 
-struct FfmpegMp3Encoder {
+/// ffmpeg / lame のように、raw PCM を子プロセスの stdin へ流して MP3 を書き出させる
+/// エンコーダの共通部分 (起動・stdin 書き込み・終了待ち・出力検査)。
+///
+/// ツール固有なのはコマンド構築と、失敗時の stderr をエラーへ変換する関数だけ。
+/// 失敗を別のツールへ暗黙に切り替えることはしない。
+struct PipedProcessEncoder {
+    tool: &'static str,
     output_path: PathBuf,
     child: Child,
     stdin: Option<ChildStdin>,
+}
+
+impl PipedProcessEncoder {
+    /// `command` (引数は構築済み) の stdin を pipe、stdout を捨て、stderr を pipe にして起動する。
+    /// `launch_hint` は起動失敗時に `failed to launch <tool>.` へ続ける案内文。
+    fn spawn(
+        tool: &'static str,
+        mut command: Command,
+        output_path: PathBuf,
+        launch_hint: &str,
+    ) -> Result<Self> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("failed to launch {tool}. {launch_hint}"))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .with_context(|| format!("failed to open {tool} stdin"))?;
+
+        Ok(Self {
+            tool,
+            output_path,
+            child,
+            stdin: Some(stdin),
+        })
+    }
+
+    fn write_samples(&mut self, samples: &[i16]) -> Result<()> {
+        let tool = self.tool;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .with_context(|| format!("{tool} stdin is already closed"))?;
+        stdin.write_all(&i16_samples_to_le_bytes(samples))?;
+        Ok(())
+    }
+
+    /// stdin を閉じて子プロセスの終了を待つ。失敗時は stderr を `map_failure` で
+    /// ツール固有のエラーへ変換し、成功時は出力ファイルを検査して返す。
+    fn finish(mut self, map_failure: fn(&str) -> anyhow::Error) -> Result<EncodedAudio> {
+        if let Some(mut stdin) = self.stdin.take() {
+            stdin.flush().ok();
+            drop(stdin);
+        }
+
+        let output = self.child.wait_with_output()?;
+        if !output.status.success() {
+            return Err(map_failure(&String::from_utf8_lossy(&output.stderr)));
+        }
+
+        EncodedAudio::from_output(&self.output_path, EncoderFormat::Mp3)
+    }
+}
+
+struct FfmpegMp3Encoder {
+    piped: PipedProcessEncoder,
 }
 
 impl FfmpegMp3Encoder {
@@ -231,74 +299,49 @@ impl FfmpegMp3Encoder {
             command.arg(arg);
         }
 
-        command
-            .arg("-y")
-            .arg(&output_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+        command.arg("-y").arg(&output_path);
 
-        let mut child = command.spawn().with_context(|| {
-            format!(
-                "failed to launch ffmpeg. Ensure '{}' is installed and available in PATH",
-                settings.ffmpeg_path
-            )
-        })?;
-
-        let stdin = child.stdin.take().context("failed to open ffmpeg stdin")?;
-
+        let launch_hint = format!(
+            "Ensure '{}' is installed and available in PATH",
+            settings.ffmpeg_path
+        );
         Ok(Self {
-            output_path,
-            child,
-            stdin: Some(stdin),
+            piped: PipedProcessEncoder::spawn("ffmpeg", command, output_path, &launch_hint)?,
         })
     }
 }
 
 impl StreamingEncoder for FfmpegMp3Encoder {
     fn write_samples(&mut self, samples: &[i16]) -> Result<()> {
-        let stdin = self
-            .stdin
-            .as_mut()
-            .context("ffmpeg stdin is already closed")?;
-        stdin.write_all(&i16_samples_to_le_bytes(samples))?;
-        Ok(())
+        self.piped.write_samples(samples)
     }
 
-    fn finish(mut self: Box<Self>) -> Result<EncodedAudio> {
-        if let Some(mut stdin) = self.stdin.take() {
-            stdin.flush().ok();
-            drop(stdin);
-        }
-
-        let output = self.child.wait_with_output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // 手順 15: libmp3lame が組み込まれていない ffmpeg ビルドを使うと
-            // `Unknown encoder 'libmp3lame'` で失敗する。この失敗は暗黙 fallback
-            // させず、明示的に ffmpeg バックエンドの libmp3lame 非対応として
-            // bubble up する (--mp3-encoder lame への切替はユーザーの明示選択で行う)。
-            if stderr.contains("Unknown encoder 'libmp3lame'") {
-                return Err(anyhow!(
-                    "ffmpeg does not support libmp3lame (--mp3-encoder ffmpeg) on this system: {}. \
-                     Re-run with --mp3-encoder lame to use the stand-alone lame binary instead.",
-                    stderr.trim()
-                ));
-            }
-            bail!("ffmpeg failed during mp3 encoding: {}", stderr);
-        }
-
-        EncodedAudio::from_output(&self.output_path, EncoderFormat::Mp3)
+    fn finish(self: Box<Self>) -> Result<EncodedAudio> {
+        self.piped.finish(ffmpeg_failure)
     }
+}
+
+/// ffmpeg が失敗終了したときの stderr をエラーへ変換する。
+fn ffmpeg_failure(stderr: &str) -> anyhow::Error {
+    // 手順 15: libmp3lame が組み込まれていない ffmpeg ビルドを使うと
+    // `Unknown encoder 'libmp3lame'` で失敗する。この失敗は暗黙 fallback
+    // させず、明示的に ffmpeg バックエンドの libmp3lame 非対応として
+    // bubble up する (--mp3-encoder lame への切替はユーザーの明示選択で行う)。
+    if stderr.contains("Unknown encoder 'libmp3lame'") {
+        return anyhow!(
+            "ffmpeg does not support libmp3lame (--mp3-encoder ffmpeg) on this system: {}. \
+             Re-run with --mp3-encoder lame to use the stand-alone lame binary instead.",
+            stderr.trim()
+        );
+    }
+    anyhow!("ffmpeg failed during mp3 encoding: {}", stderr)
 }
 
 /// `lame` コマンドへ raw PCM を stdin pipe し、16 kHz / mono / 48 kbps MP3 を
 /// 生成するストリーミングエンコーダ。暗黙 fallback 禁止: ffmpeg backend とは
 /// 完全に独立し、ユーザーが `--mp3-encoder lame` を明示選択したときのみ使われる。
 struct LameMp3Encoder {
-    output_path: PathBuf,
-    child: Child,
-    stdin: Option<ChildStdin>,
+    piped: PipedProcessEncoder,
 }
 
 impl LameMp3Encoder {
@@ -345,55 +388,32 @@ impl LameMp3Encoder {
             .arg("-b")
             .arg(settings.bitrate_kbps.to_string())
             .arg("-")
-            .arg(&output_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .arg(&output_path);
 
-        let mut child = command.spawn().with_context(|| {
-            format!(
-                "failed to launch lame. Ensure '{}' is installed and executable. \
-                 Override the path with --lame-path or GROQ_LAME_PATH.",
-                settings.lame_path
-            )
-        })?;
-
-        let stdin = child.stdin.take().context("failed to open lame stdin")?;
-
+        let launch_hint = format!(
+            "Ensure '{}' is installed and executable. \
+             Override the path with --lame-path or GROQ_LAME_PATH.",
+            settings.lame_path
+        );
         Ok(Self {
-            output_path,
-            child,
-            stdin: Some(stdin),
+            piped: PipedProcessEncoder::spawn("lame", command, output_path, &launch_hint)?,
         })
     }
 }
 
 impl StreamingEncoder for LameMp3Encoder {
     fn write_samples(&mut self, samples: &[i16]) -> Result<()> {
-        let stdin = self
-            .stdin
-            .as_mut()
-            .context("lame stdin is already closed")?;
-        stdin.write_all(&i16_samples_to_le_bytes(samples))?;
-        Ok(())
+        self.piped.write_samples(samples)
     }
 
-    fn finish(mut self: Box<Self>) -> Result<EncodedAudio> {
-        if let Some(mut stdin) = self.stdin.take() {
-            stdin.flush().ok();
-            drop(stdin);
-        }
-
-        let output = self.child.wait_with_output()?;
-        if !output.status.success() {
-            bail!(
-                "lame failed during mp3 encoding: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        EncodedAudio::from_output(&self.output_path, EncoderFormat::Mp3)
+    fn finish(self: Box<Self>) -> Result<EncodedAudio> {
+        self.piped.finish(lame_failure)
     }
+}
+
+/// lame が失敗終了したときの stderr をエラーへ変換する。
+fn lame_failure(stderr: &str) -> anyhow::Error {
+    anyhow!("lame failed during mp3 encoding: {}", stderr)
 }
 
 struct WavEncoder {
