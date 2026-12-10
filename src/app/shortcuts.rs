@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 /// evdev の打鍵がこの時間より古いときは実行せず破棄する。ウィンドウが最小化されている間は
 /// 再描画されず打鍵が溜まるため、復帰直後に古い Space/Q を誤実行しないようにする (RC-4)。
-pub(super) const MAX_HOTKEY_AGE: Duration = Duration::from_millis(500);
+const MAX_HOTKEY_AGE: Duration = Duration::from_millis(500);
 
 /// 今フレームでショートカットを読む経路。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
