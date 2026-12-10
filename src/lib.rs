@@ -8,6 +8,7 @@
 pub mod app;
 pub mod audio;
 pub mod config;
+pub mod copy_guard;
 pub mod encoder;
 #[cfg(test)]
 mod fixture;
