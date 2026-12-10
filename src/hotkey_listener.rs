@@ -720,8 +720,10 @@ fn classify_open_error(path: &Path, error: &io::Error) -> OpenError {
 mod tests {
     use super::*;
     use anyhow::anyhow;
-    use crossbeam_channel::TryRecvError;
+    use crossbeam_channel::{RecvTimeoutError, TryRecvError};
     use eframe::egui::Key;
+    use evdev::uinput::VirtualDevice;
+    use evdev::AttributeSet;
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Mutex, MutexGuard};
@@ -1611,5 +1613,180 @@ mod tests {
         assert!(matches!(denied, OpenError::PermissionDenied(_)), "{denied}");
         let missing = classify_open_error(path, &io::Error::from(io::ErrorKind::NotFound));
         assert!(matches!(missing, OpenError::Other(_)), "{missing}");
+    }
+
+    // ---- 実カーネル uinput テストの補助 (手順 22 / S2) ----
+    //
+    // 重要: 実カーネルの仮想キーボードは **キーイベントを一切 emit しない**。uinput のキーは
+    // 実セッションのフォーカス窓へ届いてしまうため、「生成 → 破棄」によるホットプラグ検出の
+    // 確認にだけ使う。`emit` を呼ぶコードをここへ足さないこと。
+    //
+    // 実 `spawn_keyboard_listener()` は利用者の実キーボードも読む。`Hotkey` (打鍵) の内容は
+    // 表示も記録もしない。`expect_*` / `assert_no_event` は想定外イベントを `{other:?}` で
+    // 表示するため、実デバイスを読むテストでは使わない (Block 1 監査 W2)。
+
+    const UINPUT_PROBE_NAME: &str = "groq-whisper-e2e-kbd";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DeviceEdge {
+        Attached,
+        Detached,
+    }
+
+    /// 名前が `device_name` のデバイスの `edge` を `timeout` まで待つ。それ以外のイベント
+    /// (他デバイスの Attached / Detached、`ScanFailed`、`Hotkey`) は内容を見ずに読み飛ばし、
+    /// 失敗メッセージには読み飛ばした件数だけを入れる (打鍵内容・他デバイス名を出さない)。
+    fn wait_for_named_device_event(
+        listener: &KeyboardListener,
+        device_name: &str,
+        edge: DeviceEdge,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let mut skipped = 0_usize;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match listener.receiver().recv_timeout(remaining) {
+                Ok(KeyboardEvent::Attached { name, .. })
+                    if edge == DeviceEdge::Attached && name == device_name =>
+                {
+                    return Ok(());
+                }
+                Ok(KeyboardEvent::Detached { name, .. })
+                    if edge == DeviceEdge::Detached && name == device_name =>
+                {
+                    return Ok(());
+                }
+                Ok(_) => skipped += 1,
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "timed out after {timeout:?} waiting for {edge:?} of {device_name} \
+                         (skipped {skipped} other events)"
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(format!(
+                        "listener channel closed while waiting for {edge:?} of {device_name} \
+                         (skipped {skipped} other events)"
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn named_device_wait_skips_other_devices_and_hotkeys() {
+        let world = FakeWorld::default();
+        let other = world.connect_keyboard("event3", 100, "Other Keyboard");
+        let (listener, _probes) = spawn_fake(&world);
+        // 利用者の打鍵に相当するイベントが、待っているデバイスの前に届く。
+        other.send(press(KeyCode::KEY_SPACE)).unwrap();
+        let probe = world.connect_keyboard("event4", 101, UINPUT_PROBE_NAME);
+
+        wait_for_named_device_event(&listener, UINPUT_PROBE_NAME, DeviceEdge::Attached, WAIT)
+            .expect("the probe attach must be found among other events");
+
+        // 送信側を閉じると reader が読み取りエラーで終わり、Detached が届く。
+        drop(probe);
+        wait_for_named_device_event(&listener, UINPUT_PROBE_NAME, DeviceEdge::Detached, WAIT)
+            .expect("the probe detach must be found");
+    }
+
+    #[test]
+    fn named_device_wait_timeout_reports_only_counts() {
+        let world = FakeWorld::default();
+        let other = world.connect_keyboard("event3", 100, "Other Keyboard");
+        let (listener, _probes) = spawn_fake(&world);
+        other.send(press(KeyCode::KEY_SPACE)).unwrap();
+
+        let error = wait_for_named_device_event(
+            &listener,
+            UINPUT_PROBE_NAME,
+            DeviceEdge::Attached,
+            Duration::from_millis(300),
+        )
+        .expect_err("the probe never attaches");
+
+        // Attached(Other Keyboard) と Hotkey の 2 件だけを数え、内容は出さない。
+        assert!(
+            error.contains("timed out") && error.contains("skipped 2 other events"),
+            "unexpected message: {error}"
+        );
+        assert!(
+            !error.contains("Other Keyboard") && !error.contains("Space"),
+            "message must not expose other devices or keystrokes: {error}"
+        );
+    }
+
+    const UINPUT_WAIT: Duration = Duration::from_secs(3);
+
+    /// 仮想キーボード (キー能力は KEY_SPACE / KEY_A のみ) を作る。drop で消える。
+    /// `emit` は呼ばない。`/dev/uinput` を開けないときは明示的に失敗する (暗黙に skip しない)。
+    fn create_probe_keyboard() -> VirtualDevice {
+        let keys: AttributeSet<KeyCode> =
+            [KeyCode::KEY_SPACE, KeyCode::KEY_A].into_iter().collect();
+        VirtualDevice::builder()
+            .expect("cannot open /dev/uinput (check permissions)")
+            .name(UINPUT_PROBE_NAME)
+            .with_keys(&keys)
+            .expect("set key capabilities")
+            .build()
+            .expect("create the virtual keyboard")
+    }
+
+    fn await_probe_edge(listener: &KeyboardListener, edge: DeviceEdge, started: Instant) {
+        wait_for_named_device_event(listener, UINPUT_PROBE_NAME, edge, UINPUT_WAIT)
+            .unwrap_or_else(|message| panic!("{message}"));
+        println!(
+            "[uinput] {edge:?} {UINPUT_PROBE_NAME} at +{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 実カーネルの uinput で、仮想キーボードの生成・破棄・再生成を実 listener が検出する (S2)。
+    ///
+    /// `#[ignore]` 理由: 実 `/dev/uinput` と `/dev/input` を使うため。`just e2e-hotplug` で
+    /// 実行する。`verify-local` / `test-ignored` からは `--skip real_uinput` で除外する。
+    #[test]
+    #[ignore]
+    fn real_uinput_keyboard_hotplug_is_detected() {
+        let listener = spawn_keyboard_listener().expect("spawn the real keyboard listener");
+        let started = Instant::now();
+
+        let device = create_probe_keyboard();
+        await_probe_edge(&listener, DeviceEdge::Attached, started);
+
+        drop(device);
+        await_probe_edge(&listener, DeviceEdge::Detached, started);
+
+        let device = create_probe_keyboard();
+        await_probe_edge(&listener, DeviceEdge::Attached, started);
+        drop(device);
+    }
+
+    /// GUI の evdev 経路を目視確認する (手順 23) ための補助。仮想キーボードを
+    /// 「3 秒保持 → 破棄 → 1 秒待機 → 再生成して 3 秒保持 → 破棄」する。emit しない。
+    ///
+    /// `#[ignore]` 理由: 実 `/dev/uinput` を使うため。`just e2e-uinput-cycle` で実行する。
+    #[test]
+    #[ignore]
+    fn uinput_probe_device_cycle() {
+        let started = Instant::now();
+        for cycle in 1..=2 {
+            let device = create_probe_keyboard();
+            println!(
+                "[uinput] cycle {cycle}: created at +{:?}",
+                started.elapsed()
+            );
+            thread::sleep(Duration::from_secs(3));
+            drop(device);
+            println!(
+                "[uinput] cycle {cycle}: destroyed at +{:?}",
+                started.elapsed()
+            );
+            if cycle == 1 {
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
     }
 }

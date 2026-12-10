@@ -30,6 +30,10 @@ help:
       '  just -- run-release --help          # pass CLI args to release binary' \
       '  just run-debug                      # launch the desktop app in debug UI mode' \
       '' \
+      'Real-kernel E2E (virtual keyboard only, never emits key events):' \
+      '  just e2e-hotplug                    # listener detects a uinput keyboard attach/detach' \
+      '  just e2e-uinput-cycle               # create/destroy the virtual keyboard for GUI checks' \
+      '' \
       'Smoke tests:' \
       '  just smoke-encode                   # fixture -> 16 kHz mono 48 kbps MP3' \
       '  GROQ_API_KEY=... just verify-api    # real Groq transcription smoke' \
@@ -95,9 +99,17 @@ test:
 test-no-run:
     cargo test --no-run
 
-# 実機依存テストも含めた全テスト (ignored を展開)
+# 実機依存テストも含めた全テスト (ignored を展開。実セッションの入力デバイスを増減させる uinput テストは除き、`just e2e-hotplug` / `just e2e-uinput-cycle` で個別に実行する)
 test-ignored:
-    cargo test -- --ignored
+    cargo test -- --ignored --skip real_uinput --skip uinput_probe
+
+# 実 /dev/uinput の仮想キーボード (groq-whisper-e2e-kbd) の生成・破棄・再生成を実 listener が検出することを確認する (キーイベントは emit しない。/dev/uinput を開けなければ失敗し、skip しない)
+e2e-hotplug:
+    cargo test --lib -- --ignored --exact hotkey_listener::tests::real_uinput_keyboard_hotplug_is_detected --nocapture
+
+# GUI の evdev 経路確認用に、仮想キーボードを 3 秒保持 → 破棄 → 1 秒待機 → 再生成 3 秒 → 破棄する (キーイベントは emit しない)
+e2e-uinput-cycle:
+    cargo test --lib -- --ignored --exact hotkey_listener::tests::uinput_probe_device_cycle --nocapture
 
 # リリースビルド (薄いラッパー)
 build:
@@ -157,8 +169,9 @@ verify-local input="data/test_rec.mp3" output="target/smoke/streamed-lame-16k.mp
     @echo "[verify-local] 4/8 cargo test"
     cargo test
     # 5. lame / ffmpeg / ffprobe / fixture に依存する ignored test も明示実行する。
-    @echo "[verify-local] 5/8 cargo test -- --ignored"
-    cargo test -- --ignored
+    # 実カーネルの uinput を使うテスト (real_uinput / uinput_probe) は入力デバイスを増減させるため除外する。
+    @echo "[verify-local] 5/8 cargo test -- --ignored (without real uinput tests)"
+    cargo test -- --ignored --skip real_uinput --skip uinput_probe
     # 6. GUI と実マイクを使わず、fixture 音声から streaming MP3 を生成する。
     @echo "[verify-local] 6/8 smoke-encode"
     bash scripts/smoke-encode.sh "{{input}}" "{{output}}"
