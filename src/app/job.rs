@@ -121,6 +121,11 @@ fn finish_transcription_job<F>(
 {
     let cleanup_path = recording.encoded_audio.path.clone();
     let result = (|| -> anyhow::Result<Box<CompletedJob>> {
+        // キーが無ければ送信しないので、「送信します」の Stage より前に確認する。
+        let api =
+            transcriber_config.ok_or_else(|| anyhow!("GROQ_API_KEY が設定されていません。"))?;
+        let model = api.model.clone();
+
         let file_size_kb = recording.encoded_audio.byte_len as f64 / 1024.0;
         let _ = tx.send(AppMessage::Stage(format!(
             "Groq API へ送信します: {} / {:.1} KiB / {:.2} 秒 (device: {}, sr: {} Hz, ch: {}, samples: {})",
@@ -132,10 +137,6 @@ fn finish_transcription_job<F>(
             recording.input_channels,
             recording.captured_samples,
         )));
-
-        let api =
-            transcriber_config.ok_or_else(|| anyhow!("GROQ_API_KEY が設定されていません。"))?;
-        let model = api.model.clone();
 
         let transcript = transcribe(&api, &recording.encoded_audio)?;
         Ok(Box::new(CompletedJob {
@@ -253,6 +254,46 @@ mod tests {
             messages.last(),
             Some(AppMessage::JobFinished(Err(_)))
         ));
+    }
+
+    #[test]
+    fn missing_api_key_fails_without_send_stage() {
+        let path = temp_audio_path("missing-key");
+        let recording = sample_recording(&path);
+        let (tx, rx) = unbounded();
+        let transcribe_called = std::cell::Cell::new(false);
+
+        finish_transcription_job(
+            recording,
+            None,
+            false,
+            |_, _| {
+                transcribe_called.set(true);
+                Err(anyhow!("transcribe must not be called without an API key"))
+            },
+            &tx,
+        );
+
+        let messages: Vec<AppMessage> = rx.try_iter().collect();
+        assert!(
+            !messages.iter().any(|message| matches!(
+                message,
+                AppMessage::Stage(stage) if stage.contains("Groq API へ送信します")
+            )),
+            "a job without an API key must not report the send stage: {messages:?}"
+        );
+        assert!(
+            matches!(
+                messages.last(),
+                Some(AppMessage::JobFinished(Err(error))) if error.contains("GROQ_API_KEY")
+            ),
+            "a job without an API key must fail with the missing-key error: {messages:?}"
+        );
+        assert!(!path.exists(), "failed job must remove temporary audio");
+        assert!(
+            !transcribe_called.get(),
+            "transcribe must not be called without an API key"
+        );
     }
 
     #[test]
